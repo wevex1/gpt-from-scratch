@@ -1,14 +1,14 @@
 import numpy as np
 
 class Tensor:
-    def __init__(self, data, requires_grad=False, _children=(), op='', _backward=None):
+    def __init__(self, data, requires_grad=False, _children=(), _op='', _backward=None):
         self.data = np.array(data, dtype=np.float64)
         self.requires_grad = requires_grad
         self.grad = None
         self.ndim = self.data.ndim
         self.shape = self.data.shape
         self._prev = set(_children)
-        self.op = op
+        self._op = _op
         self._backward = _backward
 
 
@@ -75,7 +75,7 @@ class Tensor:
 
     def __add__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data + other.data, op='+')
+        result = Tensor(self.data + other.data, _op='+')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
@@ -89,7 +89,7 @@ class Tensor:
 
     def __sub__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data - other.data, op='-')
+        result = Tensor(self.data - other.data, _op='-')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
@@ -103,7 +103,7 @@ class Tensor:
 
     def __truediv__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data / other.data, op='/')
+        result = Tensor(self.data / other.data, _op='/')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
@@ -117,7 +117,7 @@ class Tensor:
     
     def __mul__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data * other.data, op='*')
+        result = Tensor(self.data * other.data, _op='*')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
@@ -130,7 +130,7 @@ class Tensor:
 
 
     def __pow__(self, other):
-        result = Tensor(self.data**other, op='**')
+        result = Tensor(self.data**other, _op='**')
         result.requires_grad = self.requires_grad
         result._prev = (self,)
 
@@ -142,7 +142,7 @@ class Tensor:
 
 
     def __neg__(self):
-        result = Tensor(-self.data, self.requires_grad, op="*(-1)")
+        result = Tensor(-self.data, self.requires_grad, _op="*(-1)")
         result._prev = (self,)
 
         def backward():
@@ -163,7 +163,7 @@ class Tensor:
 
     def __rsub__(self, other):
         other = self.convert_to_tensor(other)
-        result = Tensor(other.data - self.data, op='-')
+        result = Tensor(other.data - self.data, _op='-')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
@@ -177,7 +177,7 @@ class Tensor:
 
     def __rtruediv__(self, other):
         other = self.convert_to_tensor(other)
-        result = Tensor(other.data / self.data, op='/')
+        result = Tensor(other.data / self.data, _op='/')
         result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
         result._prev = (self, other)
 
