@@ -239,8 +239,9 @@ def test_pow_requires_grad_propagation():
 def test_pow_records_parent():
     x = Tensor(2.0, requires_grad=True)
     out = x ** 2
-    assert len(out.parents) == 1
-    assert out.parents[0] is x
+    parents = list(out._prev)
+    assert len(parents) == 1
+    assert parents[0] is x
 
 
 def test_backward_pow_square():
