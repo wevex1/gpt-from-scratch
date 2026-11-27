@@ -22,7 +22,7 @@ Contract
    unbroadcast to the operand's shape before accumulating.
 
 These tests set the result's gradient by hand and call its stored rule
-(`out.op()`), because sum/mean are a later roadmap item and backward() needs
+(`out._backward()`), because sum/mean are a later roadmap item and backward() needs
 a scalar.
 """
 import numpy as np
@@ -38,7 +38,7 @@ def unbroadcast(grad, shape):
 
 def run_rule(out):
     out.grad = np.ones(out.shape)
-    out.op()
+    out._backward()
 
 
 # ------------------------------------------------------------------ unbroadcast
