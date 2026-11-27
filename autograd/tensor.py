@@ -71,6 +71,8 @@ class Tensor:
 
         if self.grad is None:
             self.grad = np.zeros_like(self.data)
+
+        contribution = unbroadcast(contribution, self.data.shape)
         self.grad += contribution
 
     def __add__(self, other: "Tensor"):
