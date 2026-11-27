@@ -75,82 +75,82 @@ class Tensor:
 
     def __add__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data + other.data, _op='+')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(self.data + other.data, _op='+')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            self.accumulate_grad(result.grad)
-            other.accumulate_grad(result.grad)
+            self.accumulate_grad(out.grad)
+            other.accumulate_grad(out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
     
 
     def __sub__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data - other.data, _op='-')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(self.data - other.data, _op='-')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            self.accumulate_grad(result.grad)
-            other.accumulate_grad(-result.grad)
+            self.accumulate_grad(out.grad)
+            other.accumulate_grad(-out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
 
     def __truediv__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data / other.data, _op='/')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(self.data / other.data, _op='/')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            self.accumulate_grad(other.data**-1 * result.grad)
-            other.accumulate_grad((-self.data/other.data**2) * result.grad)
+            self.accumulate_grad(other.data**-1 * out.grad)
+            other.accumulate_grad((-self.data/other.data**2) * out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
     
     def __mul__(self, other: "Tensor"):
         other = self.convert_to_tensor(other)
-        result = Tensor(self.data * other.data, _op='*')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(self.data * other.data, _op='*')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            self.accumulate_grad(other.data * result.grad)
-            other.accumulate_grad(self.data * result.grad)
+            self.accumulate_grad(other.data * out.grad)
+            other.accumulate_grad(self.data * out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
 
     def __pow__(self, other):
-        result = Tensor(self.data**other, _op='**')
-        result.requires_grad = self.requires_grad
-        result._prev = (self,)
+        out = Tensor(self.data**other, _op='**')
+        out.requires_grad = self.requires_grad
+        out._prev = (self,)
 
         def backward():
-            self.accumulate_grad((other * (self.data**(other-1)) * result.grad))
+            self.accumulate_grad((other * (self.data**(other-1)) * out.grad))
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
 
     def __neg__(self):
-        result = Tensor(-self.data, self.requires_grad, _op="*(-1)")
-        result._prev = (self,)
+        out = Tensor(-self.data, self.requires_grad, _op="*(-1)")
+        out._prev = (self,)
 
         def backward():
-            self.accumulate_grad(-result.grad)
+            self.accumulate_grad(-out.grad)
 
-        result._backward = backward
+        out._backward = backward
 
-        return result
+        return out
 
 
     def __radd__(self, other):
@@ -163,33 +163,43 @@ class Tensor:
 
     def __rsub__(self, other):
         other = self.convert_to_tensor(other)
-        result = Tensor(other.data - self.data, _op='-')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(other.data - self.data, _op='-')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            other.accumulate_grad(result.grad)
-            self.accumulate_grad(-result.grad)
+            other.accumulate_grad(out.grad)
+            self.accumulate_grad(-out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
 
     def __rtruediv__(self, other):
         other = self.convert_to_tensor(other)
-        result = Tensor(other.data / self.data, _op='/')
-        result.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        result._prev = (self, other)
+        out = Tensor(other.data / self.data, _op='/')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
 
         def backward():
-            other.accumulate_grad(self.data**-1 * result.grad)
-            self.accumulate_grad((-other.data/self.data**2) * result.grad)
+            other.accumulate_grad(self.data**-1 * out.grad)
+            self.accumulate_grad((-other.data/self.data**2) * out.grad)
 
-        result._backward = backward
-        return result
+        out._backward = backward
+        return out
 
 
 
     
 def unbroadcast(grad, shape):
-    return 0
+    while grad.ndim > len(shape):
+        grad = grad.sum(axis=0)
+
+    if grad.shape == shape:
+        return grad
+
+    for i in range(len(shape)):
+        if shape[i] == 1:
+            grad = grad.sum(axis=i, keepdims=True)
+
+    return grad
