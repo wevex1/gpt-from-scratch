@@ -1,6 +1,8 @@
 import numpy as np
 
 class Tensor:
+    __array_ufunc__ = None
+
     def __init__(self, data, requires_grad=False, _children=(), _op='', _backward=None):
         self.data = np.array(data, dtype=np.float64)
         self.requires_grad = requires_grad
@@ -22,6 +24,10 @@ class Tensor:
         for parent in self._prev:
             self.build_order(parent, visited, order)
 
+        for node in order:
+            if node._backward is not None and node.requires_grad:
+                node.grad = np.zeros_like(node.data)
+
         order.append(self)
 
         while order:
@@ -33,30 +39,38 @@ class Tensor:
 
 
     def build_order(self, node, visited, order):
-        if node in visited:
-            return
+        stack = [(node, False)]
+        while stack:
+            current, expanded = stack.pop()
 
-        visited.add(node)
-        for parent in node._prev:
-            self.build_order(parent, visited, order)
+            if expanded:
+                if current.requires_grad:
+                    order.append(current)
+                continue
 
-        if node.requires_grad:
-            order.append(node)
+            if current in visited:
+                continue
+
+            if current._backward is not None:
+                current.grad = np.zeros_like(current.data)
+
+            visited.add(current)
+            stack.append((current, True))
+            for parent in current._prev:
+                if parent not in visited:
+                    stack.append((parent, False))
 
 
-    def zero_grad(self, node=None, visited=None):
-        visited = set() if visited is None else visited
-
-        if node is None:
-            node = self
-
-        if node in visited:
-            return
-
-        node.grad = None
-        visited.add(node)
-        for parent in node._prev:
-            self.zero_grad(parent, visited)
+    def zero_grad(self):
+        visited = set()
+        stack = [self]
+        while stack:
+            node = stack.pop()
+            if node in visited:
+                continue
+            visited.add(node)
+            node.grad = None
+            stack.extend(node._prev)
 
 
     def convert_to_tensor(self, other):
@@ -155,6 +169,10 @@ class Tensor:
         return out
 
 
+    def __matmul__(self, other):
+        return self.matmul(other)
+
+
     def __radd__(self, other):
         return self + other
 
@@ -165,30 +183,17 @@ class Tensor:
 
     def __rsub__(self, other):
         other = self.convert_to_tensor(other)
-        out = Tensor(other.data - self.data, _op='-')
-        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        out._prev = (self, other)
-
-        def backward():
-            other.accumulate_grad(out.grad)
-            self.accumulate_grad(-out.grad)
-
-        out._backward = backward
-        return out
+        return other - self
 
 
     def __rtruediv__(self, other):
         other = self.convert_to_tensor(other)
-        out = Tensor(other.data / self.data, _op='/')
-        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
-        out._prev = (self, other)
+        return other / self
 
-        def backward():
-            other.accumulate_grad(self.data**-1 * out.grad)
-            self.accumulate_grad((-other.data/self.data**2) * out.grad)
 
-        out._backward = backward
-        return out
+    def __rmatmul__(self, other):
+        other = self.convert_to_tensor(other)
+        return other.matmul(self)
 
 
     def sum(self, axis=None, keepdims=False):
@@ -219,11 +224,74 @@ class Tensor:
             
 
     def reshape(self, shape):
-        return 0
+        if np.prod(self.shape) != np.prod(shape) and np.prod(shape) > 0:
+            raise ValueError
 
-    def transpose(self, axis=None):
-        return 0
+        data = self.data.copy()
+        data = np.reshape(data, shape)
+        out = Tensor(data, self.requires_grad, (self,), _op="reshape")
 
+        def backward():
+            grad = out.grad.reshape(self.shape)
+            self.accumulate_grad(grad)
+
+        out._backward = backward
+        return out
+    
+
+    def transpose(self, axes=None):
+        if axes is None:
+            axes = tuple(reversed(range(self.ndim)))
+
+        if self.ndim != 0:
+            axes = np.lib.array_utils.normalize_axis_tuple(axes, self.ndim)
+        
+        data = self.data.copy()
+        data = np.transpose(data, axes)
+        out = Tensor(data, self.requires_grad, (self,), _op="transpose")
+
+        def backward():
+            q = np.argsort(axes)
+            grad = out.grad.transpose(q)
+            self.accumulate_grad(grad)
+
+        out._backward = backward
+        return out
+
+
+    def matmul(self, other):
+        other = self.convert_to_tensor(other)
+        out = Tensor(self.data @ other.data, _op='@')
+        out.requires_grad = self.requires_grad if self.requires_grad else other.requires_grad
+        out._prev = (self, other)
+
+        def backward():
+            a = self.data
+            b = other.data
+            g = out.grad
+
+            if b.ndim == 1:
+                b = np.expand_dims(b, axis=-1)
+                g = np.expand_dims(g, axis=-1)
+
+            if a.ndim == 1:
+                a = np.expand_dims(a, axis=-2)
+                g = np.expand_dims(g, axis=-2)
+
+            da = g @ np.swapaxes(b, -2, -1)
+            db = np.swapaxes(a, -2, -1) @ g
+            
+            if self.ndim == 1:
+                da = np.squeeze(da, -2)
+            if other.ndim == 1:
+                db = np.squeeze(db, -1)
+
+            self.accumulate_grad(da)
+            other.accumulate_grad(db)
+
+
+        out._backward = backward
+        return out
 
         
 def normalize(axis, ndim):

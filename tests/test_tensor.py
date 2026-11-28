@@ -418,6 +418,28 @@ def test_deep_chain_does_not_hit_the_recursion_limit():
     assert x.grad == pytest.approx(1.0)
 
 
+def test_zero_grad_on_a_deep_chain_does_not_hit_the_recursion_limit():
+    x = Tensor(2.0, requires_grad=True)
+    y = x
+    for _ in range(1500):
+        y = y + 1
+    y.backward()
+    y.zero_grad()
+    assert is_cleared(x.grad)
+    assert is_cleared(y.grad)
+
+
+def test_backward_after_zero_grad_on_a_deep_chain_starts_fresh():
+    x = Tensor(2.0, requires_grad=True)
+    y = x
+    for _ in range(1500):
+        y = y * 1.0
+    y.backward()
+    y.zero_grad()
+    y.backward()
+    assert x.grad == pytest.approx(1.0)
+
+
 # ------------------------------------------------------ reflected operator backward
 
 def test_reflected_add_backward():
