@@ -293,6 +293,59 @@ class Tensor:
         out._backward = backward
         return out
 
+
+    def relu(self):
+        out = Tensor(np.maximum(0, self.data), self.requires_grad)
+        out._op = "ReLU"
+        out._prev = (self, )
+
+        def backward():
+            mask = self.data > 0
+            self.accumulate_grad(out.grad * mask)
+
+                
+        out._backward = backward
+        return out
+
+    
+    def tanh(self):
+        out = Tensor(np.tanh(self.data), self.requires_grad)
+        out._op = "tanh"
+        out._prev = (self, )
+
+        def backward():
+            self.accumulate_grad(out.grad * (1 - out.data**2))
+
+                
+        out._backward = backward
+        return out
+
+
+    def exp(self):
+        out = Tensor(np.exp(self.data), self.requires_grad)
+        out._op = "exp"
+        out._prev = (self, )
+
+        def backward():
+            self.accumulate_grad(out.grad * out.data)
+
+                
+        out._backward = backward
+        return out
+
+    
+    def log(self):
+        out = Tensor(np.log(self.data), self.requires_grad)
+        out._op = "log"
+        out._prev = (self, )
+
+        def backward():
+            self.accumulate_grad(out.grad / self.data)
+
+                
+        out._backward = backward
+        return out
+
         
 def normalize(axis, ndim):
     if axis is None:
