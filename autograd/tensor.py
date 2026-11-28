@@ -197,10 +197,11 @@ class Tensor:
         
         def backward():
             axes = normalize(axis, self.ndim)
+            contribution = out.grad
             if not keepdims:
-                out.grad = np.expand_dims(out.grad, axes)
+                contribution = np.expand_dims(contribution, axes)
 
-            self.accumulate_grad(out.grad)
+            self.accumulate_grad(contribution)
 
         out._prev = (self,)
         out._op = 'sum'
@@ -216,6 +217,14 @@ class Tensor:
 
         return result
             
+
+    def reshape(self, shape):
+        return 0
+
+    def transpose(self, axis=None):
+        return 0
+
+
         
 def normalize(axis, ndim):
     if axis is None:
@@ -224,14 +233,15 @@ def normalize(axis, ndim):
 
     
 def unbroadcast(grad, shape):
-    while grad.ndim > len(shape):
-        grad = grad.sum(axis=0)
+    out = grad.copy()
+    while out.ndim > len(shape):
+        out = out.sum(axis=0)
 
-    if grad.shape == shape:
-        return grad
+    if out.shape == shape:
+        return out
 
     for i in range(len(shape)):
         if shape[i] == 1:
-            grad = grad.sum(axis=i, keepdims=True)
+            out = out.sum(axis=i, keepdims=True)
 
-    return grad
+    return out
