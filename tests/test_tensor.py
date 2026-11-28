@@ -2,11 +2,33 @@
 
 Contract: see the conversation / ROADMAP.md. Tensor is float64, requires_grad
 defaults to False, ops return new Tensors and never mutate their inputs.
+
+Decisions added after the test audit
+------------------------------------
+- Constants stay untracked: a Python number or a plain Tensor with
+  requires_grad=False never gets a grad, and combining such operands gives a
+  result with requires_grad False.
+- backward() on a graph that was already back-propagated adds ONE MORE full
+  gradient to every tracked leaf (the same as rebuilding the graph and calling
+  backward again). Gradients of intermediate nodes are not carried over from the
+  previous call, so a second call never over-counts.
+- zero_grad() called on any node clears every node reachable through _prev.
+  "Cleared" means grad is None or all zeros; both are accepted.
+- backward() must not depend on Python's recursion limit: a chain of 1500 ops
+  has to work.
+- A NumPy array or NumPy scalar on the LEFT of + - * / produces a Tensor, not
+  an ndarray, so the graph is not lost.
+- Tensor(array) copies its input, and no op result shares memory with an input.
 """
 import numpy as np
 import pytest
 
 from autograd.tensor import Tensor
+
+
+def is_cleared(grad):
+    """A cleared gradient is None or all zeros."""
+    return grad is None or not np.any(grad)
 
 
 # ---------------------------------------------------------------- construction
@@ -153,12 +175,21 @@ def test_backward_div():
 
 
 def test_grad_has_same_shape_as_data():
-    # Seeded by hand: out = (x * w) summed manually via a scalar-valued chain.
+    # A 0-d tensor reduced to itself: the gradient keeps shape ().
     x = Tensor(4.0, requires_grad=True)
     y = x * x
     y.backward()
     assert isinstance(x.grad, np.ndarray)
     assert x.grad.shape == x.data.shape
+
+
+def test_vector_grad_has_data_shape_and_the_right_values():
+    # L = sum(x**3 * w)  ->  dL/dx = 3 x^2 w, one different value per element.
+    x = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    w = Tensor([1.0, 10.0, 100.0])
+    ((x ** 3) * w).sum().backward()
+    assert x.grad.shape == (3,)
+    np.testing.assert_allclose(x.grad, [3.0, 120.0, 2700.0])
 
 
 def test_reused_node_accumulates():
@@ -186,7 +217,7 @@ def test_grads_accumulate_across_backward_calls_until_zero_grad():
     (x * 3).backward()
     assert x.grad == pytest.approx(6.0)
     x.zero_grad()
-    assert x.grad is None
+    assert is_cleared(x.grad)
     (x * 3).backward()
     assert x.grad == pytest.approx(3.0)
 
@@ -239,9 +270,8 @@ def test_pow_requires_grad_propagation():
 def test_pow_records_parent():
     x = Tensor(2.0, requires_grad=True)
     out = x ** 2
-    parents = list(out._prev)
-    assert len(parents) == 1
-    assert parents[0] is x
+    # x must be a parent. Extra constant parents are allowed.
+    assert x in out._prev
 
 
 def test_backward_pow_square():
@@ -278,3 +308,248 @@ def test_backward_pow_several_scalar_inputs():
     total = (xs[0] ** 2) + (xs[1] ** 2) + (xs[2] ** 2)
     total.backward()
     assert [x.grad for x in xs] == pytest.approx([2.0, 4.0, 6.0])
+
+
+# ----------------------------------------------- graph structure (audit additions)
+# Every earlier multi-path test shares only LEAVES, so a wrong visiting order
+# (preorder DFS, BFS) or a missing visited set passed unnoticed. These share an
+# INTERMEDIATE node, which is the case that exposes those bugs.
+
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        (lambda h: h * h + h, 26.0),  # y = 4x^2 + 2x at x = 3 -> 8x + 2 = 26
+        (lambda h: h + h * 3, 8.0),   # y = 4h = 8x            -> 8
+        (lambda h: h * h * h, 216.0),  # y = 8x^3               -> 24x^2 = 216
+        (lambda h: (h + h) * (h + 1), 52.0),  # 2h(h+1) = 8x^2+4x -> 16x+4 = 52
+    ],
+    ids=["square-plus-self", "short-path-first", "cube", "pair-of-sums"],
+)
+def test_shared_intermediate_node(build, expected):
+    x = Tensor(3.0, requires_grad=True)
+    build(x * 2).backward()
+    assert x.grad == pytest.approx(expected)
+
+
+def test_diamond_graph():
+    # a -> b = a*2 and c = a*3 -> y = b*c = 6a^2 -> dy/da = 12a
+    a = Tensor(2.0, requires_grad=True)
+    b = a * 2
+    c = a * 3
+    (b * c).backward()
+    assert a.grad == pytest.approx(24.0)
+
+
+def test_node_used_far_apart_in_the_graph():
+    # h is used at depth 1 and again after a long detour through other ops.
+    x = Tensor(2.0, requires_grad=True)
+    h = x * 3
+    detour = ((h + 1) * 2 - 1) * 2
+    (detour + h).backward()
+    # detour = 4h + 2, so y = 5h + 2 -> dy/dx = 15
+    assert x.grad == pytest.approx(15.0)
+
+
+@pytest.mark.parametrize(
+    "build, expected",
+    [
+        (lambda x: x * x, 6.0),
+        (lambda x: x - x, 0.0),
+        (lambda x: x / x, 0.0),
+        (lambda x: x + x, 2.0),
+    ],
+    ids=["mul", "sub", "div", "add"],
+)
+def test_same_tensor_on_both_sides(build, expected):
+    x = Tensor(3.0, requires_grad=True)
+    build(x).backward()
+    assert x.grad == pytest.approx(expected)
+
+
+# ------------------------------------------------- repeated backward and zero_grad
+
+def test_backward_twice_on_the_same_graph_adds_one_more_gradient():
+    x = Tensor(2.0, requires_grad=True)
+    y = (x * 2) * 3
+    y.backward()
+    assert x.grad == pytest.approx(6.0)
+    y.backward()
+    assert x.grad == pytest.approx(12.0)
+
+
+def test_backward_three_times_on_a_graph_with_a_shared_node():
+    x = Tensor(3.0, requires_grad=True)
+    h = x * 2
+    y = h * h + h  # dy/dx = 26
+    for call in (1, 2, 3):
+        y.backward()
+        assert x.grad == pytest.approx(26.0 * call)
+
+
+def test_zero_grad_from_the_root_clears_the_whole_graph():
+    x = Tensor(2.0, requires_grad=True)
+    h = x * 2
+    y = h * 3
+    y.backward()
+    y.zero_grad()
+    assert is_cleared(x.grad)
+    assert is_cleared(h.grad)
+    assert is_cleared(y.grad)
+    y.backward()
+    assert x.grad == pytest.approx(6.0)
+
+
+def test_zero_grad_reaches_a_leaf_on_the_second_branch():
+    a = Tensor(2.0, requires_grad=True)
+    b = Tensor(3.0, requires_grad=True)
+    y = (a * 2) + (b * 3)
+    y.backward()
+    y.zero_grad()
+    assert is_cleared(a.grad)
+    assert is_cleared(b.grad)
+
+
+def test_deep_chain_does_not_hit_the_recursion_limit():
+    x = Tensor(2.0, requires_grad=True)
+    y = x
+    for _ in range(1500):
+        y = y + 1
+    y.backward()
+    assert x.grad == pytest.approx(1.0)
+
+
+# ------------------------------------------------------ reflected operator backward
+
+def test_reflected_add_backward():
+    x = Tensor(4.0, requires_grad=True)
+    (1 + x).backward()
+    assert x.grad == pytest.approx(1.0)
+
+
+def test_reflected_sub_backward():
+    x = Tensor(4.0, requires_grad=True)
+    (2 - x).backward()
+    assert x.grad == pytest.approx(-1.0)
+
+
+def test_reflected_sub_backward_with_non_unit_upstream():
+    # y = 5 * (2 - x) -> dy/dx = -5. Catches a missing or swapped sign when the
+    # upstream gradient is not 1.
+    x = Tensor(4.0, requires_grad=True)
+    (5 * (2 - x)).backward()
+    assert x.grad == pytest.approx(-5.0)
+
+
+def test_reflected_truediv_backward_with_non_unit_upstream():
+    # y = 3 * (6 / x) at x = 2 -> dy/dx = -18 / x^2 = -4.5
+    x = Tensor(2.0, requires_grad=True)
+    (3 * (6 / x)).backward()
+    assert x.grad == pytest.approx(-4.5)
+
+
+# --------------------------------------- requires_grad through the right operand
+
+@pytest.mark.parametrize(
+    "op, expected",
+    [
+        (lambda c, x: c - x, -1.0),
+        (lambda c, x: c / x, -1.5),   # -c / x^2 = -6 / 4
+        (lambda c, x: c * x, 6.0),
+        (lambda c, x: c + x, 1.0),
+        (lambda c, x: -x, -1.0),
+    ],
+    ids=["sub", "div", "mul", "add", "neg"],
+)
+def test_grad_flows_through_an_untracked_left_operand(op, expected):
+    # The extra "* 1" makes the op a non-root node, so its requires_grad flag
+    # decides whether backward visits it.
+    c, x = Tensor(6.0), Tensor(2.0, requires_grad=True)
+    (op(c, x) * 1).backward()
+    assert x.grad == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda c, x: x + c,
+        lambda c, x: x - c,
+        lambda c, x: x * c,
+        lambda c, x: x / c,
+        lambda c, x: c - x,
+        lambda c, x: c / x,
+    ],
+    ids=["x+c", "x-c", "x*c", "x/c", "c-x", "c/x"],
+)
+def test_constant_operand_is_never_given_a_grad(op):
+    c, x = Tensor(5.0), Tensor(2.0, requires_grad=True)
+    op(c, x).backward()
+    assert c.grad is None
+    assert x.grad is not None
+
+
+def test_python_numbers_stay_untracked():
+    assert (Tensor(1.0) + 2).requires_grad is False
+    assert (2 - Tensor(1.0)).requires_grad is False
+    assert (Tensor(1.0) / 2).requires_grad is False
+    assert (2 / Tensor(1.0)).requires_grad is False
+
+
+# ----------------------------------------------------------- copying and aliasing
+
+def test_construction_copies_a_float64_input_array():
+    arr = np.array([1.0, 2.0])
+    t = Tensor(arr)
+    arr[0] = 99.0
+    np.testing.assert_array_equal(t.data, [1.0, 2.0])
+
+
+@pytest.mark.parametrize(
+    "op",
+    [lambda x: x + 0, lambda x: x * 1, lambda x: x - 0, lambda x: x / 1, lambda x: x ** 1,
+     lambda x: -(-x)],
+    ids=["add0", "mul1", "sub0", "div1", "pow1", "neg-neg"],
+)
+def test_result_does_not_share_memory_with_the_input(op):
+    x = Tensor([1.0, 2.0])
+    out = op(x)
+    out.data[0] = 99.0
+    np.testing.assert_array_equal(x.data, [1.0, 2.0])
+
+
+# ---------------------------------------------------- NumPy objects on the left
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        lambda left, a: left + a,
+        lambda left, a: left - a,
+        lambda left, a: left * a,
+        lambda left, a: left / a,
+    ],
+    ids=["add", "sub", "mul", "div"],
+)
+@pytest.mark.parametrize(
+    "left",
+    [np.array([1.0, 2.0, 3.0, 4.0]), np.float64(2.0)],
+    ids=["ndarray", "numpy-scalar"],
+)
+def test_numpy_object_on_the_left_gives_a_tensor(op, left):
+    a = Tensor(np.full((3, 4), 2.0), requires_grad=True)
+    out = op(left, a)
+    assert isinstance(out, Tensor)
+    assert out.requires_grad is True
+    np.testing.assert_allclose(out.data, op(left, a.data))
+
+
+def test_numpy_array_on_the_left_keeps_the_graph():
+    row = np.array([1.0, 2.0, 3.0, 4.0])
+    a = Tensor(np.arange(1.0, 13.0).reshape(3, 4), requires_grad=True)
+    (row * a).sum().backward()
+    np.testing.assert_allclose(a.grad, np.broadcast_to(row, (3, 4)))
+
+
+def test_numpy_array_on_the_left_of_sub_keeps_the_graph():
+    row = np.array([1.0, 2.0, 3.0, 4.0])
+    a = Tensor(np.arange(1.0, 13.0).reshape(3, 4), requires_grad=True)
+    (row - a).sum().backward()
+    np.testing.assert_allclose(a.grad, -np.ones((3, 4)))

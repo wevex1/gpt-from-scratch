@@ -198,3 +198,90 @@ def test_mean_of_squares():
     x = make()
     (x * x).mean().backward()
     np.testing.assert_allclose(x.grad, 2 * X / 12.0)
+
+
+# ===================================================== audit additions: reductions
+
+@pytest.mark.parametrize("reduce", [lambda t: t.sum(axis=0), lambda t: t.mean(axis=0)],
+                         ids=["sum", "mean"])
+def test_reduction_node_grad_keeps_its_own_shape(reduce):
+    # The node that sum/mean returns must not have its .grad rewritten into the
+    # expanded (keepdims-style) shape while the gradient is pushed back.
+    x = make()
+    r = reduce(x)
+    (r * Tensor(np.ones(4))).sum().backward()
+    assert r.grad.shape == r.shape == (4,)
+
+
+def test_sum_keepdims_axis0_then_weighted():
+    w = np.array([[1.0, 2.0, 3.0, 4.0]])
+    x = make()
+    (x.sum(axis=0, keepdims=True) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w, X.shape))
+
+
+def test_sum_negative_axis_then_weighted():
+    w = np.array([1.0, 2.0, 3.0])
+    x = make()
+    (x.sum(axis=-1) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w[:, None], X.shape))
+
+
+def test_sum_3d_middle_axis_then_weighted():
+    data = np.arange(24.0).reshape(2, 3, 4)
+    w = np.arange(1.0, 9.0).reshape(2, 4)
+    x = make(data)
+    (x.sum(axis=1) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w[:, None, :], data.shape))
+
+
+def test_sum_3d_outer_axes_then_weighted():
+    data = np.arange(24.0).reshape(2, 3, 4)
+    w = np.array([1.0, 2.0, 3.0])
+    x = make(data)
+    (x.sum(axis=(0, 2)) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w[None, :, None], data.shape))
+
+
+def test_sum_of_a_zero_dim_tensor():
+    x = Tensor(5.0, requires_grad=True)
+    out = x.sum()
+    assert out.shape == ()
+    assert out.data == pytest.approx(5.0)
+    out.backward()
+    assert x.grad.shape == ()
+    assert x.grad == pytest.approx(1.0)
+
+
+def test_mean_of_a_zero_dim_tensor():
+    x = Tensor(5.0, requires_grad=True)
+    out = x.mean()
+    assert out.data == pytest.approx(5.0)
+    out.backward()
+    assert x.grad.shape == ()
+    assert x.grad == pytest.approx(1.0)
+
+
+def test_sum_untracked_input_builds_no_gradient():
+    x = make(requires_grad=False)
+    out = x.sum(axis=0)
+    assert out.requires_grad is False
+    assert x.grad is None
+
+
+@pytest.mark.parametrize("axis, count", [(0, 2), (1, 3), (2, 4), (-1, 4), ((0, 2), 8),
+                                         ((1, 2), 12), (None, 24)])
+def test_mean_3d_gradient_is_one_over_count(axis, count):
+    data = np.arange(24.0).reshape(2, 3, 4)
+    x = make(data)
+    x.mean(axis=axis).sum().backward()
+    assert x.grad.shape == data.shape
+    np.testing.assert_allclose(x.grad, np.full(data.shape, 1.0 / count))
+
+
+def test_mean_3d_weighted_over_two_axes():
+    data = np.arange(24.0).reshape(2, 3, 4)
+    w = np.array([1.0, 2.0, 3.0])
+    x = make(data)
+    (x.mean(axis=(0, 2)) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w[None, :, None], data.shape) / 8.0)
