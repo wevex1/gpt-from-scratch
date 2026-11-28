@@ -198,7 +198,7 @@ class Tensor:
         def backward():
             axes = normalize(axis, self.ndim)
             if not keepdims:
-                out.grad = np.expand_dims(out.grad, axis=axes)
+                out.grad = np.expand_dims(out.grad, axes)
 
             self.accumulate_grad(out.grad)
 
@@ -209,6 +209,14 @@ class Tensor:
         return out
 
 
+    def mean(self, axis=None, keepdims=False):
+        out = self.sum(axis, keepdims)
+        axes = normalize(axis, self.ndim)
+        result = out / Tensor(np.prod(np.take(self.shape, axes)))
+
+        return result
+            
+        
 def normalize(axis, ndim):
     if axis is None:
         axis = tuple(range(ndim))
