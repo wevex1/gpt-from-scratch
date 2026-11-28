@@ -191,6 +191,28 @@ class Tensor:
         return out
 
 
+    def sum(self, axis=None, keepdims=False):
+        data = self.data.sum(axis=axis, keepdims=keepdims)
+        out = Tensor(data,requires_grad=self.requires_grad)
+        
+        def backward():
+            axes = normalize(axis, self.ndim)
+            if not keepdims:
+                out.grad = np.expand_dims(out.grad, axis=axes)
+
+            self.accumulate_grad(out.grad)
+
+        out._prev = (self,)
+        out._op = 'sum'
+        out._backward = backward
+        
+        return out
+
+
+def normalize(axis, ndim):
+    if axis is None:
+        axis = tuple(range(ndim))
+    return axis
 
     
 def unbroadcast(grad, shape):
