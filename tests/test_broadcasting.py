@@ -364,3 +364,127 @@ def test_end_to_end_three_dims_with_a_vector_and_a_scalar():
     np.testing.assert_allclose(v.grad, numeric_grad(lambda t: loss(X, t, S), V), atol=1e-5)
     assert s.grad.shape == ()
     np.testing.assert_allclose(s.grad, numeric_grad(lambda t: loss(X, V, t), S), atol=1e-5)
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+
+A23 = np.arange(1.0, 7.0).reshape(2, 3)
+W23 = np.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]) * 1.5
+
+
+def test_add_and_sub_pass_a_non_uniform_upstream_gradient_through():
+    # With all-ones upstream a rule that ignores out.grad looks correct.
+    a = Tensor(A23.copy(), requires_grad=True)
+    b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    ((a + b) * Tensor(W23)).sum().backward()
+    np.testing.assert_allclose(a.grad, W23)
+    np.testing.assert_allclose(b.grad, W23.sum(axis=0))
+
+    a2 = Tensor(A23.copy(), requires_grad=True)
+    b2 = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    ((a2 - b2) * Tensor(W23)).sum().backward()
+    np.testing.assert_allclose(a2.grad, W23)
+    np.testing.assert_allclose(b2.grad, -W23.sum(axis=0))
+
+
+@pytest.mark.parametrize(
+    "op",
+    [lambda a, b: a + b, lambda a, b: a - b, lambda a, b: a * b, lambda a, b: a / b],
+    ids=["add", "sub", "mul", "div"],
+)
+@pytest.mark.parametrize(
+    "shape_a, shape_b", [((3, 4), (5,)), ((2, 3), (3, 2)), ((3, 4), (4, 3))]
+)
+def test_incompatible_shapes_raise_value_error_in_the_forward_pass(op, shape_a, shape_b):
+    a = Tensor(np.ones(shape_a), requires_grad=True)
+    b = Tensor(np.ones(shape_b), requires_grad=True)
+    with pytest.raises(ValueError):
+        op(a, b)
+
+
+# --- the same broadcast tensor used more than once
+
+def test_broadcast_vector_added_to_itself_accumulates_both_uses():
+    b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    (b + b).sum().backward()
+    np.testing.assert_allclose(b.grad, [2.0, 2.0, 2.0])
+
+
+def test_broadcast_operand_visited_before_and_after_its_consumer():
+    # a*b + a : a is a direct operand of the sum and an operand of the product.
+    a = Tensor(A23.copy(), requires_grad=True)
+    b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    (a * b + a).sum().backward()
+    np.testing.assert_allclose(a.grad, np.broadcast_to([1.0, 2.0, 3.0], (2, 3)) + 1.0)
+    np.testing.assert_allclose(b.grad, A23.sum(axis=0))
+
+
+def test_broadcast_operand_pushed_twice_onto_the_traversal_stack():
+    # b + a*b : the broadcast operand b is reached first from the sum, then
+    # again from the product, which is the double-visit path of build_order.
+    a = Tensor(A23.copy(), requires_grad=True)
+    b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    (b + a * b).sum().backward()
+    np.testing.assert_allclose(a.grad, np.broadcast_to([1.0, 2.0, 3.0], (2, 3)))
+    np.testing.assert_allclose(b.grad, 2.0 + A23.sum(axis=0))
+
+
+def test_zero_grad_then_backward_rebuilds_broadcast_leaf_grads():
+    a = Tensor(A23.copy(), requires_grad=True)
+    b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    loss = (a * b).sum()
+    loss.backward()
+    first = b.grad.copy()
+    loss.zero_grad()
+    loss.backward()
+    assert b.grad.shape == (3,)
+    np.testing.assert_allclose(b.grad, first)
+
+
+# --- pow with an array exponent (the result is wider than the operand)
+
+def test_pow_with_an_array_exponent_unbroadcasts_the_base_gradient():
+    base = np.array([1.0, 2.0, 3.0, 4.0])
+    a = Tensor(base.copy(), requires_grad=True)
+    out = a ** np.full((3, 4), 2.0)
+    assert out.shape == (3, 4)
+    run_rule(out)
+    assert a.grad.shape == (4,)
+    np.testing.assert_allclose(a.grad, 3 * 2.0 * base)   # 3 rows, d/da a**2 = 2a
+
+
+# --- unbroadcast corner cases
+
+@pytest.mark.parametrize(
+    "grad_shape, target",
+    [((0, 4), (4,)), ((0,), (1,)), ((3, 0), (3, 1)), ((2, 0, 3), (3,))],
+)
+def test_unbroadcast_of_a_zero_size_gradient_gives_zeros_of_the_target_shape(grad_shape, target):
+    out = unbroadcast(np.zeros(grad_shape), target)
+    assert out.shape == target
+    np.testing.assert_array_equal(out, np.zeros(target))
+
+
+def test_zero_size_operand_broadcast_against_a_vector():
+    a = Tensor(np.zeros((0, 4)), requires_grad=True)
+    b = Tensor(np.zeros(4), requires_grad=True)
+    (a + b).sum().backward()
+    assert a.grad.shape == (0, 4)
+    np.testing.assert_array_equal(b.grad, np.zeros(4))
+
+
+@pytest.mark.parametrize("shape", [(1, 4), (3, 1), (1, 1), (1, 3, 1)])
+def test_unbroadcast_same_shape_with_size_one_axes_is_an_unchanged_new_array(shape):
+    g = np.arange(float(np.prod(shape))).reshape(shape)
+    out = unbroadcast(g, shape)
+    np.testing.assert_array_equal(out, g)
+    assert out.shape == shape
+    assert not np.shares_memory(out, g)
+
+
+# DESIGN DECISION (flip or delete if you decide otherwise): a gradient that can
+# not be reduced to the operand's shape is an error, not a silently wrong array.
+@pytest.mark.parametrize("grad_shape, target", [((3, 4), (5,)), ((3, 4), (3, 5)), ((4,), (2, 4))])
+def test_unbroadcast_to_an_incompatible_shape_raises_value_error(grad_shape, target):
+    with pytest.raises(ValueError):
+        unbroadcast(np.ones(grad_shape), target)

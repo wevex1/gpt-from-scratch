@@ -1118,3 +1118,115 @@ def test_grad_check_restores_data_and_flags_when_f_raises(n_good_calls):
 
     assert_data_unchanged(inputs, before, "after f raised inside grad_check")
     assert [t.requires_grad for t in inputs] == flags
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+
+def test_grad_check_checks_the_output_shape_before_it_calls_backward(monkeypatch):
+    # Tensor.backward raises the same ValueError for a non-scalar root, so the
+    # test above passes even if grad_check's own check is deleted. Forbidding
+    # backward makes that check observable.
+    def forbidden(self):
+        raise AssertionError("backward() ran before grad_check checked the output shape")
+
+    monkeypatch.setattr(Tensor, "backward", forbidden)
+    with pytest.raises(ValueError):
+        grad_check(lambda x: x * 2.0, tensors(symmetric((2,), 200)))
+
+
+def test_flags_are_restored_after_the_non_scalar_error():
+    inputs = tensors(symmetric((2,), 201), symmetric((3,), 202))
+    with pytest.raises(ValueError):
+        grad_check(lambda x, y: x * 2.0, inputs)
+    assert [t.requires_grad for t in inputs] == [False, False]
+
+
+def test_exceptions_raised_inside_backward_propagate_and_restore_state():
+    # Contract item 8 names backward() as well as f. Every other exception test
+    # raises from f, so a try/except around backward() would go unnoticed.
+    def bad_backward(data, g):
+        raise RuntimeError("backward boom")
+
+    def f(x):
+        return custom_unary(x, lambda d: d * 2.0, bad_backward).sum()
+
+    inputs = tensors(symmetric(S23, 203))
+    before = snapshot(inputs)
+
+    with pytest.raises(RuntimeError, match="backward boom"):
+        grad_check(f, inputs)
+
+    assert_data_unchanged(inputs, before, "after backward() raised")
+    assert inputs[0].requires_grad is False
+
+
+def test_numerical_grad_restores_a_later_input_when_f_raises_while_it_is_nudged():
+    # Input 0 has 3 elements = calls 1-6; call 7 nudges input 1 to x + eps and
+    # call 8 raises while input 1 holds x - eps.
+    inputs = tensors(np.array([0.1, -0.37, 1.9]), np.array([1e-9, 0.123456789, -1e-5]))
+    before = snapshot(inputs)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        numerical_grad(failing_after(7), inputs)
+
+    assert_data_unchanged(inputs, before, "after f raised on the second input")
+
+
+def test_grad_check_restores_a_later_input_when_f_raises_while_it_is_nudged():
+    inputs = tensors(np.array([0.1, -0.37, 1.9]), np.array([1e-9, 0.123456789, -1e-5]))
+    before = snapshot(inputs)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        grad_check(failing_after(8), inputs)      # call 1 is grad_check's own forward
+
+    assert_data_unchanged(inputs, before, "after f raised on the second input")
+    assert [t.requires_grad for t in inputs] == [False, False]
+
+
+def test_a_difference_exactly_equal_to_atol_passes_and_one_ulp_more_fails():
+    # C = 0 makes the numerical gradient exactly 0, so the analytic error is
+    # exactly the offset and np.allclose's "<=" can be tested on the boundary.
+    f, inputs = linear_case(np.zeros((2, 3)), 1e-5)
+    assert_verdict(grad_check(f, inputs, atol=1e-5, rtol=0.0), True, "|diff| == atol is allowed")
+
+    f2, inputs2 = linear_case(np.zeros((2, 3)), np.nextafter(1e-5, 1.0))
+    assert_verdict(grad_check(f2, inputs2, atol=1e-5, rtol=0.0), False, "|diff| just above atol")
+
+
+def test_zero_size_input_gives_an_empty_numerical_grad_and_a_passing_check():
+    x = Tensor(np.zeros((0, 3)))
+
+    def f(t):
+        return (t * 0.0).sum()
+
+    (grad,) = numerical_grad(f, [x])
+    assert grad.shape == (0, 3)
+    assert grad.dtype == np.float64
+    assert_verdict(grad_check(f, [x]), True, "an empty input has nothing to mismatch")
+
+
+def test_nan_in_the_numerical_gradient_is_a_mismatch():
+    # log of a negative element is nan in the forward pass (so nan numerically)
+    # while this op's backward still returns finite numbers.
+    def f(x):
+        return custom_unary(x, lambda d: np.log(d), lambda d, g: g / d).sum()
+
+    inputs = tensors(np.array([-1.0, 2.0]))
+    with np.errstate(invalid="ignore"):
+        result = grad_check(f, inputs)
+    assert_verdict(result, False, "nan numerical gradient must not pass")
+
+
+def test_input_that_backward_never_reaches_keeps_a_none_grad():
+    x, y = tensors(symmetric(S23, 204), symmetric((4,), 205))
+    grad_check(lambda x, y: (x * x).sum(), [x, y])
+    assert y.grad is None
+    assert x.grad is not None
+
+
+def test_grad_holds_this_calls_gradient_and_is_not_accumulated_across_calls():
+    X = symmetric(S23, 206)
+    (x,) = tensors(X)
+    grad_check(lambda x: (x * x).sum(), [x])
+    grad_check(lambda x: (x * x).sum(), [x])
+    np.testing.assert_allclose(x.grad, 2.0 * X)

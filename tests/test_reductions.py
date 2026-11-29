@@ -14,8 +14,11 @@ Forward
   - out.data equals np.sum / np.mean of self.data, and out.shape matches.
   - self.data is never modified.
   - out.requires_grad is True if self.requires_grad, else False.
-  - out is wired into the graph like every other op: self is in out._prev,
+  - sum: out is wired into the graph like every other op: self is in out._prev,
     and out._backward is set.
+  - mean is composed as sum / count today, so self is NOT in out._prev (the
+    node it returns is the division node). Only sum promises that; for mean
+    the contract is that gradients reach self (see the backward tests).
 
 Backward
   - sum: every input element contributed once to the output, so the gradient
@@ -285,3 +288,124 @@ def test_mean_3d_weighted_over_two_axes():
     x = make(data)
     (x.mean(axis=(0, 2)) * Tensor(w)).sum().backward()
     np.testing.assert_allclose(x.grad, np.broadcast_to(w[None, :, None], data.shape) / 8.0)
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+
+def reduced_shape(shape, axis, keepdims):
+    return np.sum(np.zeros(shape), axis=axis, keepdims=keepdims).shape
+
+
+def expected_reduction_grad(shape, axis, keepdims, W, count):
+    """Gradient of ((reduce(x) * W).sum()) w.r.t. x, built without autograd:
+    put the reduced axes back as size 1, broadcast W over them, divide by the
+    number of averaged elements (1 for sum)."""
+    ndim = len(shape)
+    if axis is None:
+        axes = tuple(range(ndim))
+    else:
+        axes = tuple(a % ndim for a in (axis if isinstance(axis, tuple) else (axis,)))
+    kept_shape = tuple(1 if i in axes else s for i, s in enumerate(shape))
+    return np.broadcast_to(np.asarray(W).reshape(kept_shape), shape) / count
+
+
+# (shape, axis, number of elements averaged together)
+REDUCTION_CASES = [
+    ((3, 1), None, 3), ((3, 1), 0, 3), ((3, 1), 1, 1), ((3, 1), -1, 1),
+    ((1, 4), None, 4), ((1, 4), 0, 1), ((1, 4), 1, 4),
+    ((1, 1), None, 1), ((1, 1), 0, 1), ((1, 1), (0, 1), 1),
+    ((2, 3, 4), (-1, -3), 8), ((2, 3, 4), (0, -1), 8), ((2, 3, 4), (-3, -1), 8),
+    ((2, 3, 4), (-1, -2), 12), ((2, 3, 4), (0, 1), 6), ((2, 3, 4), -2, 3),
+]
+
+
+@pytest.mark.parametrize("keepdims", [False, True])
+@pytest.mark.parametrize("shape, axis, count", REDUCTION_CASES)
+def test_sum_gradient_with_weights_for_size_one_negative_and_3d_axes(shape, axis, count, keepdims):
+    data = np.arange(1.0, np.prod(shape) + 1.0).reshape(shape)
+    out_shape = reduced_shape(shape, axis, keepdims)
+    W = np.arange(1.0, np.prod(out_shape) + 1.0).reshape(out_shape)
+    x = make(data)
+    out = x.sum(axis=axis, keepdims=keepdims)
+    np.testing.assert_allclose(out.data, data.sum(axis=axis, keepdims=keepdims))
+    (out * Tensor(W)).sum().backward()
+    assert x.grad.shape == shape
+    np.testing.assert_allclose(x.grad, expected_reduction_grad(shape, axis, keepdims, W, 1))
+
+
+@pytest.mark.parametrize("keepdims", [False, True])
+@pytest.mark.parametrize("shape, axis, count", REDUCTION_CASES)
+def test_mean_gradient_with_weights_for_size_one_negative_and_3d_axes(shape, axis, count, keepdims):
+    data = np.arange(1.0, np.prod(shape) + 1.0).reshape(shape)
+    out_shape = reduced_shape(shape, axis, keepdims)
+    W = np.arange(1.0, np.prod(out_shape) + 1.0).reshape(out_shape)
+    x = make(data)
+    out = x.mean(axis=axis, keepdims=keepdims)
+    np.testing.assert_allclose(out.data, data.mean(axis=axis, keepdims=keepdims))
+    (out * Tensor(W)).sum().backward()
+    assert x.grad.shape == shape
+    np.testing.assert_allclose(x.grad, expected_reduction_grad(shape, axis, keepdims, W, count))
+
+
+def test_sum_backward_with_axis_minus_two_expands_the_right_axis():
+    w = np.array([1.0, 2.0, 3.0, 4.0])
+    x = make()
+    (x.sum(axis=-2) * Tensor(w)).sum().backward()
+    np.testing.assert_allclose(x.grad, np.broadcast_to(w, X.shape))
+
+
+# --- invalid axes raise at the forward call
+
+@pytest.mark.parametrize("axis", [2, -3, (0, 0), (0, 2), 5])
+@pytest.mark.parametrize("method", ["sum", "mean"])
+def test_invalid_axis_raises_value_error(method, axis):
+    with pytest.raises(ValueError):
+        getattr(make(), method)(axis=axis)
+
+
+# --- zero-dim and zero-size inputs
+
+@pytest.mark.parametrize("method", ["sum", "mean"])
+def test_zero_dim_reduction_keeps_shape_and_keepdims_does_not_change_it(method):
+    x = Tensor(5.0, requires_grad=True)
+    for keepdims in (False, True):
+        out = getattr(x, method)(keepdims=keepdims)
+        assert out.shape == ()
+        assert out.data == pytest.approx(5.0)
+
+
+def test_sum_of_a_zero_size_tensor_gives_a_zero_size_gradient():
+    x = Tensor(np.zeros((0, 3)), requires_grad=True)
+    x.sum().backward()
+    assert x.grad.shape == (0, 3)
+
+
+def test_sum_over_the_empty_axis_gives_zeros_and_an_empty_gradient():
+    x = Tensor(np.zeros((0, 3)), requires_grad=True)
+    out = x.sum(axis=0)
+    np.testing.assert_array_equal(out.data, np.zeros(3))
+    (out * Tensor([1.0, 2.0, 3.0])).sum().backward()
+    assert x.grad.shape == (0, 3)
+
+
+# --- tracked and untracked inputs, fan-out of different reductions
+
+@pytest.mark.parametrize("method", ["sum", "mean"])
+def test_reduction_of_an_untracked_tensor_next_to_a_tracked_one(method):
+    a = make(requires_grad=False)
+    b = make()
+    (getattr(a, method)() + getattr(b, method)()).backward()
+    assert a.grad is None
+    assert b.grad is not None
+
+
+def test_two_different_reductions_of_one_tensor_accumulate():
+    x = make()
+    (x.sum(axis=0).sum() + x.sum(axis=1).sum()).backward()
+    np.testing.assert_allclose(x.grad, 2.0 * np.ones(X.shape))
+
+
+def test_sum_plus_mean_of_one_tensor_accumulate():
+    x = make()
+    (x.sum() + x.mean()).backward()
+    np.testing.assert_allclose(x.grad, np.full(X.shape, 1.0 + 1.0 / 12.0))

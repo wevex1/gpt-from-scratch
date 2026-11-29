@@ -765,6 +765,8 @@ def test_three_matrix_chain_hand_computed_with_sum():
     (a @ b @ c).sum().backward()
 
     np.testing.assert_allclose(a.grad, [[0.0, 2.5], [0.0, 2.5]])
+    # dB = A^T @ ones @ C^T, was computed by backward() but never asserted.
+    np.testing.assert_allclose(b.grad, [[0.0, 10.0], [0.0, 15.0]])
     np.testing.assert_allclose(c.grad, [[4.0, 4.0], [6.0, 6.0]])
 
 
@@ -879,3 +881,131 @@ def test_matmul_method_mismatch_raises_value_error():
 
     with pytest.raises(ValueError):
         a.matmul(b)
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+
+def test_2x2_hand_computed_with_weights_that_differ_from_a():
+    # The older 2x2 test uses W == A, which hides a mix-up of A and dC.
+    # dA = W @ B^T and dB = A^T @ W, worked out by hand.
+    a = Tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    b = Tensor([[5.0, 6.0], [7.0, 8.0]], requires_grad=True)
+    W = np.array([[1.0, 0.0], [2.0, -1.0]])
+    ((a @ b) * Tensor(W)).sum().backward()
+    np.testing.assert_allclose(a.grad, [[5.0, 7.0], [4.0, 6.0]])
+    np.testing.assert_allclose(b.grad, [[7.0, -3.0], [10.0, -4.0]])
+
+
+def test_batch_broadcast_with_a_non_identity_non_symmetric_b():
+    # (2,1,2) @ (2,2): with B = identity, B^T == B and a missing transpose in dA
+    # goes unnoticed. Here ones(1,2) @ B^T = [3, 7] but ones(1,2) @ B = [4, 6].
+    a = Tensor([[[1.0, 2.0]], [[3.0, 4.0]]], requires_grad=True)
+    b = Tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    (a @ b).sum().backward()
+    np.testing.assert_allclose(a.grad, [[[3.0, 7.0]], [[3.0, 7.0]]])
+    np.testing.assert_allclose(b.grad, [[4.0, 4.0], [6.0, 6.0]])
+
+
+@pytest.mark.parametrize(
+    "shape_a, shape_b",
+    [
+        pytest.param((2, 3, 4), (1, 4, 5), id="right-batch-stretched"),
+        pytest.param((2, 1, 3, 4), (1, 5, 4, 2), id="both-batches-stretched"),
+        pytest.param((1, 3, 4), (2, 4, 5), id="left-batch-stretched"),
+    ],
+)
+def test_stretched_batch_dims_on_either_side_are_summed_back(shape_a, shape_b):
+    A, B, W = make_case(shape_a, shape_b)
+    a, b = run_weighted(A, B, W)
+    dA, dB = reference_grads(A, B, W)
+    assert a.grad.shape == shape_a
+    assert b.grad.shape == shape_b
+    np.testing.assert_allclose(a.grad, dA)
+    np.testing.assert_allclose(b.grad, dB)
+
+
+@pytest.mark.parametrize(
+    "shape_a, shape_b, zero_grad_operand",
+    [
+        pytest.param((3, 4), (0, 4, 5), "a", id="empty-batch-on-the-right"),
+        pytest.param((2, 3), (3, 0), "a", id="zero-width-output"),
+        pytest.param((0,), (0, 3), "none", id="empty-1d-left"),
+    ],
+)
+def test_zero_size_operands_give_correctly_shaped_gradients(shape_a, shape_b, zero_grad_operand):
+    a = Tensor(np.ones(shape_a), requires_grad=True)
+    b = Tensor(np.ones(shape_b), requires_grad=True)
+    (a @ b).sum().backward()
+    assert a.grad.shape == shape_a
+    assert b.grad.shape == shape_b
+    if zero_grad_operand == "a":
+        # Nothing contributed to a non-empty operand, so its gradient is zeros.
+        np.testing.assert_array_equal(a.grad, np.zeros(shape_a))
+
+
+@pytest.mark.parametrize("shape_a, shape_b", [((3,), (4, 5)), ((3,), (2, 4, 5)), ((4, 5), (3,))])
+def test_1d_operand_with_a_mismatched_inner_dim_raises_value_error(shape_a, shape_b):
+    with pytest.raises(ValueError):
+        Tensor(np.ones(shape_a)) @ Tensor(np.ones(shape_b))
+
+
+def test_python_scalar_on_the_left_raises_value_error():
+    with pytest.raises(ValueError):
+        2.0 @ Tensor(np.ones((2, 3)))
+
+
+def test_rmatmul_with_a_1d_numpy_left_operand_gives_the_right_gradient():
+    left = np.array([1.0, 2.0, 3.0])
+    b = Tensor(np.arange(1.0, 13.0).reshape(3, 4), requires_grad=True)
+    out = left @ b
+    assert isinstance(out, Tensor)
+    out.sum().backward()
+    np.testing.assert_allclose(b.grad, np.broadcast_to(left[:, None], (3, 4)))
+
+
+def test_rmatmul_with_a_batched_numpy_left_operand_sums_the_batch():
+    left = np.arange(1.0, 25.0).reshape(2, 3, 4)
+    b = Tensor(np.ones((4, 5)), requires_grad=True)
+    (left @ b).sum().backward()
+    column_totals = left.sum(axis=(0, 1))
+    np.testing.assert_allclose(b.grad, np.broadcast_to(column_totals[:, None], (4, 5)))
+
+
+def test_batched_self_matmul_accumulates_both_uses():
+    X = make_data((2, 3, 3), seed=5)
+    x = Tensor(X.copy(), requires_grad=True)
+    (x @ x).sum().backward()
+    ones = np.ones_like(X)
+    expected = np.matmul(ones, np.swapaxes(X, -1, -2)) + np.matmul(np.swapaxes(X, -1, -2), ones)
+    np.testing.assert_allclose(x.grad, expected)
+
+
+def test_gram_matrix_x_times_x_transposed():
+    # C = X X^T, G = ones(3,3) is symmetric, so dX = G X + G^T X = 2 G X.
+    X = make_data((3, 4), seed=6)
+    x = Tensor(X.copy(), requires_grad=True)
+    (x @ x.transpose()).sum().backward()
+    np.testing.assert_allclose(x.grad, 2.0 * np.ones((3, 3)) @ X)
+
+
+def test_integer_operands_are_cast_to_float64_with_float_gradients():
+    A = np.arange(6).reshape(2, 3)
+    B = np.array([[1, 2], [3, 4], [5, 6]])
+    a = Tensor(A, requires_grad=True)
+    b = Tensor(B, requires_grad=True)
+    out = a @ b
+    assert out.data.dtype == np.float64
+    np.testing.assert_array_equal(out.data, np.matmul(A, B))
+    out.sum().backward()
+    assert a.grad.dtype == np.float64 and b.grad.dtype == np.float64
+    np.testing.assert_allclose(a.grad, np.ones((2, 2)) @ B.T)
+
+
+def test_zero_grad_after_a_self_matmul_clears_the_shared_leaf():
+    A = make_data((3, 3), seed=7)
+    a = Tensor(A.copy(), requires_grad=True)
+    loss = ((a @ a) * Tensor(weights((3, 3)))).sum()   # a is pushed twice
+    loss.backward()
+    assert a.grad is not None and np.any(a.grad)
+    loss.zero_grad()
+    assert a.grad is None or not np.any(a.grad)

@@ -706,3 +706,154 @@ def test_log_of_a_product_is_a_sum_of_logs():
     np.testing.assert_allclose(out.data, np.log(A) + np.log(B))
     np.testing.assert_allclose(a.grad, W / A)
     np.testing.assert_allclose(b.grad, W / B)
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+# The contract leaves exp overflow, log of x <= 0 and nan/inf inputs open. The
+# tests below pin what NumPy defines for the forward pass and what the backward
+# formulas give, so a change in behaviour shows up. They are characterization
+# tests: if you decide to guard these inputs, update them with the decision.
+
+NUMPY_FORWARD = {
+    "relu": lambda d: np.maximum(d, 0.0),
+    "tanh": np.tanh,
+    "exp": np.exp,
+    "log": np.log,
+}
+
+
+def test_relu_at_negative_zero_and_positive_zero_has_zero_gradient():
+    x = Tensor([-0.0, 0.0], requires_grad=True)
+    (x.relu() * Tensor([3.0, 5.0])).sum().backward()
+    np.testing.assert_array_equal(x.grad, [0.0, 0.0])
+
+
+def test_relu_just_above_zero_passes_the_full_upstream_gradient():
+    x = Tensor([1e-300, -1e-300], requires_grad=True)
+    (x.relu() * Tensor([3.0, 5.0])).sum().backward()
+    np.testing.assert_array_equal(x.grad, [3.0, 0.0])
+
+
+def test_tanh_saturates_without_nan_for_huge_and_infinite_inputs():
+    data = [40.0, -40.0, 1000.0, -1000.0, np.inf, -np.inf]
+    x = Tensor(data, requires_grad=True)
+    out = x.tanh()
+    np.testing.assert_array_equal(out.data, [1.0, -1.0, 1.0, -1.0, 1.0, -1.0])
+    (out * Tensor(np.arange(1.0, 7.0))).sum().backward()
+    assert np.all(np.isfinite(x.grad))
+    np.testing.assert_array_equal(x.grad, np.zeros(6))
+
+
+def test_tanh_gradient_is_one_for_a_tiny_input():
+    x = Tensor(1e-10, requires_grad=True)
+    x.tanh().backward()
+    assert x.grad == pytest.approx(1.0)
+
+
+def test_exp_underflow_gives_zero_value_and_zero_gradient():
+    x = Tensor(-1000.0, requires_grad=True)
+    out = x.exp()
+    out.backward()
+    assert out.data == 0.0
+    assert x.grad == 0.0
+
+
+def test_exp_overflow_gives_inf_value_and_inf_gradient():
+    x = Tensor(710.0, requires_grad=True)
+    with np.errstate(over="ignore"):
+        out = x.exp()
+        out.backward()
+    assert np.isinf(out.data)
+    assert np.isinf(x.grad)
+
+
+def test_log_of_zero_is_minus_infinity_with_an_infinite_gradient():
+    x = Tensor(0.0, requires_grad=True)
+    with np.errstate(divide="ignore"):
+        out = x.log()
+        out.backward()
+    assert out.data == -np.inf
+    assert x.grad == np.inf
+
+
+def test_log_of_a_negative_number_is_nan_in_the_forward_pass():
+    x = Tensor(-1.0, requires_grad=True)
+    with np.errstate(invalid="ignore"):
+        out = x.log()
+    assert np.isnan(out.data)
+
+
+def test_log_of_a_tiny_positive_number_stays_finite():
+    x = Tensor(1e-300, requires_grad=True)
+    out = x.log()
+    out.backward()
+    assert out.data == pytest.approx(np.log(1e-300))
+    assert x.grad == pytest.approx(1e300)
+
+
+@pytest.mark.parametrize("name", ["relu", "tanh", "exp", "log"])
+def test_forward_matches_numpy_for_nan_and_infinite_inputs(name):
+    data = np.array([np.nan, np.inf, -np.inf])
+    with np.errstate(all="ignore"):
+        out = getattr(Tensor(data), name)()
+        expected = NUMPY_FORWARD[name](data)
+    np.testing.assert_array_equal(out.data, expected)
+
+
+def test_relu_gradient_at_nan_is_silently_zero_and_infinities_follow_the_sign():
+    # Documented quirk: the mask is (x > 0), which is False for nan, so a nan
+    # input hides behind a zero gradient instead of propagating.
+    x = Tensor([np.nan, np.inf, -np.inf], requires_grad=True)
+    (x.relu() * Tensor([2.0, 3.0, 4.0])).sum().backward()
+    np.testing.assert_array_equal(x.grad, [0.0, 3.0, 0.0])
+
+
+def test_tracked_and_untracked_branches_together():
+    x = Tensor([-1.0, 2.0], requires_grad=True)
+    c = Tensor([1.0, 2.0])                         # untracked leaf
+    (x.relu() + c.exp()).sum().backward()
+    np.testing.assert_array_equal(x.grad, [0.0, 1.0])
+    assert c.grad is None
+
+
+def test_different_activations_on_the_same_leaf_add_their_gradients():
+    x = Tensor(0.5, requires_grad=True)
+    (x.tanh() * x.exp()).backward()
+    t, e = np.tanh(0.5), np.exp(0.5)
+    assert x.grad == pytest.approx((1.0 - t * t) * e + t * e)
+
+
+def test_relu_of_relu_equals_relu_with_the_same_gradient():
+    data = np.array([-1.0, 2.0, 0.5])
+    W = np.array([3.0, 5.0, 7.0])
+    x = Tensor(data.copy(), requires_grad=True)
+    out = x.relu().relu()
+    np.testing.assert_array_equal(out.data, np.maximum(data, 0.0))
+    (out * Tensor(W)).sum().backward()
+    np.testing.assert_array_equal(x.grad, W * (data > 0))
+
+
+def test_tanh_of_tanh_gradient_is_the_chain_rule_product():
+    data = np.array([-1.0, 0.3, 2.0])
+    W = np.array([1.0, 2.0, 3.0])
+    x = Tensor(data.copy(), requires_grad=True)
+    (x.tanh().tanh() * Tensor(W)).sum().backward()
+    inner = np.tanh(data)
+    expected = W * (1.0 - np.tanh(inner) ** 2) * (1.0 - inner ** 2)
+    np.testing.assert_allclose(x.grad, expected)
+
+
+@pytest.mark.parametrize("name", ["relu", "tanh", "exp"])
+def test_integer_list_input_gives_float64_value_and_gradient(name):
+    x = Tensor([1, 2, 3], requires_grad=True)
+    out = getattr(x, name)()
+    assert out.data.dtype == np.float64
+    out.sum().backward()
+    assert x.grad.dtype == np.float64
+
+
+def test_zero_size_gradient_is_an_empty_float64_array():
+    x = Tensor(np.ones((0, 3)), requires_grad=True)
+    x.exp().sum().backward()
+    assert x.grad.size == 0
+    assert x.grad.dtype == np.float64

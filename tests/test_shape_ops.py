@@ -383,7 +383,9 @@ def test_transpose_untracked_operand_gets_no_grad():
     np.testing.assert_allclose(a.grad, 2.0 * X2)
 
 
-def test_transpose_of_a_zero_dim_tensor():
+def test_reshape_of_a_scalar_to_1x1_then_transpose():
+    # Renamed: transpose() here sees a 2-D tensor, not a 0-d one. The real 0-d
+    # case is test_transpose_of_a_real_zero_dim_tensor at the end of the file.
     x = Tensor(5.0, requires_grad=True)
     out = x.reshape((1, 1)).transpose()
     (out * Tensor([[3.0]])).sum().backward()
@@ -406,3 +408,132 @@ def test_transpose_with_a_size_one_axis():
     (x.transpose() * Tensor(w)).sum().backward()
     assert x.grad.shape == (1, 6)
     np.testing.assert_allclose(x.grad, w.T)
+
+
+# ------------------------------------------------ coverage gaps (Layer 1 review)
+
+def test_transpose_of_a_real_zero_dim_tensor():
+    x = Tensor(5.0, requires_grad=True)
+    out = x.transpose()
+    assert out.shape == ()
+    assert out.data == pytest.approx(5.0)
+    (out * 3).backward()
+    assert x.grad.shape == ()
+    assert x.grad == pytest.approx(3.0)
+
+
+@pytest.mark.parametrize("axes", [(0,), (0, 1, 2), (0, 2), (-3, 0), (0, -2), (1, 1)])
+def test_transpose_on_2d_rejects_bad_axes(axes):
+    # too short, too long, out of range, out of range negative, and a repeat
+    # that only appears after the negative axis is normalised (0 and -2).
+    with pytest.raises(ValueError):
+        make().transpose(axes)
+
+
+@pytest.mark.parametrize("axes", [(0, 1), (0, 1, 3), (0, 0, 1), (2, -1, 0)])
+def test_transpose_on_3d_rejects_bad_axes(axes):
+    with pytest.raises(ValueError):
+        make(X3).transpose(axes)
+
+
+@pytest.mark.parametrize("shape", [(5, -1), (-1, -1), (13,), (3, 5), (0,), (2, 2, 2, 2)])
+def test_reshape_rejects_sizes_that_do_not_fit_12_elements(shape):
+    with pytest.raises(ValueError):
+        make().reshape(shape)
+
+
+def test_reshape_of_12_elements_to_a_zero_size_shape_raises():
+    with pytest.raises(ValueError):
+        make().reshape((3, 0))
+
+
+def test_reshape_infers_minus_one_with_a_gradient_of_the_input_shape():
+    x = make()
+    (x.reshape((-1, 6)) * Tensor(weights((2, 6)))).sum().backward()
+    assert x.grad.shape == X2.shape
+    np.testing.assert_allclose(x.grad, weights((2, 6)).reshape(X2.shape))
+
+
+def test_zero_size_tensor_reshape_transpose_and_gradient_shapes():
+    x = Tensor(np.zeros((0, 3)), requires_grad=True)
+    r = x.reshape((3, 0))
+    t = x.transpose()
+    assert r.shape == (3, 0)
+    assert t.shape == (3, 0)
+    (r.sum() + t.sum()).backward()
+    assert x.grad.shape == (0, 3)
+
+
+# --- chains: forward values (the old chain tests only checked gradients)
+
+def test_transpose_then_reshape_forward_values():
+    out = make().transpose().reshape((12,))
+    np.testing.assert_array_equal(out.data, X2.T.ravel())
+
+
+def test_reshape_then_transpose_forward_values():
+    out = make().reshape((4, 3)).transpose()
+    np.testing.assert_array_equal(out.data, X2.reshape(4, 3).T)
+
+
+def test_3d_permutation_then_reshape_routes_every_weight_to_its_element():
+    # out_t[k, i, j] = x[i, j, k], so x.grad[i, j, k] must equal the weight of
+    # that output element. (2, 0, 1) is not its own inverse.
+    W = weights((4, 6))
+    x = make(X3)
+    out = x.transpose((2, 0, 1)).reshape((4, 6))
+    np.testing.assert_array_equal(out.data, np.transpose(X3, (2, 0, 1)).reshape(4, 6))
+    (out * Tensor(W)).sum().backward()
+    Wt = W.reshape(4, 2, 3)
+    for i, j, k in np.ndindex(2, 3, 4):
+        assert x.grad[i, j, k] == Wt[k, i, j]
+
+
+def test_reshape_transpose_reshape_transpose_chain_gradient():
+    x = make()
+    out = x.reshape((4, 3)).transpose().reshape((2, 6)).transpose()
+    W = weights(out.shape)
+    (out * Tensor(W)).sum().backward()
+    # Invert the same steps on W with plain numpy.
+    expected = W.T.reshape(3, 4).T.reshape(3, 4)
+    np.testing.assert_allclose(x.grad, expected)
+
+
+# --- the same node consumed twice, and intermediate node gradients
+
+def test_reshape_output_used_twice_accumulates_into_the_input():
+    x = make()
+    r = x.reshape((4, 3))
+    (r * r).sum().backward()
+    np.testing.assert_allclose(x.grad, 2.0 * X2)
+
+
+def test_transpose_output_used_twice_accumulates_into_the_input():
+    x = make()
+    t = x.transpose()
+    (t * t).sum().backward()
+    np.testing.assert_allclose(x.grad, 2.0 * X2)
+
+
+def test_intermediate_reshape_node_holds_its_weights_as_grad():
+    x = make()
+    r = x.reshape((4, 3))
+    W = weights((4, 3))
+    (r * Tensor(W)).sum().backward()
+    np.testing.assert_allclose(r.grad, W)
+
+
+def test_reshape_a_size_one_vector_to_zero_dim_with_direct_backward():
+    x = Tensor([5.0], requires_grad=True)
+    x.reshape(()).backward()
+    assert x.grad.shape == (1,)
+    assert x.grad == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("axes", [(0,), (-1,)])
+def test_transpose_of_a_vector_with_explicit_axes(axes):
+    x = Tensor([1.0, 2.0, 3.0], requires_grad=True)
+    out = x.transpose(axes)
+    np.testing.assert_array_equal(out.data, [1.0, 2.0, 3.0])
+    (out * Tensor([1.0, 10.0, 100.0])).sum().backward()
+    np.testing.assert_allclose(x.grad, [1.0, 10.0, 100.0])
