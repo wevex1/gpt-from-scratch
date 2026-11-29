@@ -1,0 +1,9 @@
+[tool.ruff]
+line-length = 100
+
+[tool.ruff.format]
+quote-style = "double"
+line-ending = "auto"      # keep each file's existing LF or CRLF endings
+
+[tool.ruff.lint]
+select = ["E", "F", "W"]  # pycodestyle errors and warnings, pyflakes (unused names and imports)
