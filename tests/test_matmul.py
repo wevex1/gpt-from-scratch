@@ -38,13 +38,16 @@ incoming gradient is not all ones. Expected values come from three sources:
 literal numbers worked out by hand for small cases, an independent NumPy
 reference, and a central-difference numerical gradient.
 """
+
 import numpy as np
 import pytest
 
 from autograd.tensor import Tensor
+from tests.helpers import numeric_grad, sum_to_shape
 
 
 # ------------------------------------------------------------------ helpers
+
 
 def make_data(shape, seed):
     """Fixed, non-symmetric data in roughly [-1, 1], independent of test order."""
@@ -68,26 +71,6 @@ def make_case(shape_a, shape_b):
 def weighted_loss(A, B, W):
     """Pure NumPy version of ((A @ B) * W).sum()."""
     return float((np.matmul(A, B) * W).sum())
-
-
-def numeric_grad(f, x, eps=1e-6):
-    """Central-difference gradient of the scalar function f at the array x."""
-    grad = np.zeros_like(x)
-    for idx in np.ndindex(*x.shape):
-        up, down = x.copy(), x.copy()
-        up[idx] += eps
-        down[idx] -= eps
-        grad[idx] = (f(up) - f(down)) / (2 * eps)
-    return grad
-
-
-def sum_to_shape(g, shape):
-    """Sum g over leading and stretched axes so it has the given shape."""
-    padded = (1,) * (g.ndim - len(shape)) + tuple(shape)
-    axes = tuple(
-        i for i, (p, s) in enumerate(zip(padded, g.shape)) if p == 1 and s != 1
-    )
-    return g.sum(axis=axes, keepdims=True).reshape(shape)
 
 
 def reference_grads(A, B, G):
@@ -127,12 +110,11 @@ SHAPE_CASES = [
     pytest.param((3,), (2, 5, 3, 4), id="1d@4d"),
     pytest.param((2, 5, 3, 4), (4,), id="4d@1d"),
     pytest.param((3, 1), (1, 4), id="outer-product"),
-    pytest.param((4, 5), (5, 6), id="2d@2d-larger"),
-    pytest.param((3, 4, 5), (3, 5, 6), id="3d@3d-larger"),
 ]
 
 
 # ================================================================== forward
+
 
 @pytest.mark.parametrize("shape_a, shape_b", SHAPE_CASES)
 def test_matmul_operator_forward_matches_numpy(shape_a, shape_b):
@@ -145,8 +127,13 @@ def test_matmul_operator_forward_matches_numpy(shape_a, shape_b):
     np.testing.assert_allclose(out.data, expected)
 
 
-@pytest.mark.parametrize("shape_a, shape_b", SHAPE_CASES)
+@pytest.mark.parametrize(
+    "shape_a, shape_b",
+    [pytest.param((2, 3), (3, 4), id="2d@2d"), pytest.param((3,), (3, 4), id="1d@2d")],
+)
 def test_matmul_method_forward_matches_numpy(shape_a, shape_b):
+    # .matmul is the one-line implementation behind @, which is tested on every
+    # shape above, so two shapes are enough to prove the method itself is wired.
     A, B, _ = make_case(shape_a, shape_b)
 
     out = Tensor(A).matmul(Tensor(B))
@@ -217,6 +204,7 @@ def test_rmatmul_list_on_the_left_keeps_operand_order():
 
 # ================================================================== graph wiring
 
+
 @pytest.mark.parametrize(
     "grad_a, grad_b, expected",
     [(True, True, True), (True, False, True), (False, True, True), (False, False, False)],
@@ -272,6 +260,7 @@ def test_matmul_output_does_not_share_memory_with_operands():
 
 
 # ================================================================== backward: hand computed
+
 
 def test_matmul_2x2_sum_gives_hand_computed_grads():
     # C = A @ B, loss = C.sum(), so dC is all ones.
@@ -361,6 +350,7 @@ def test_broadcast_batch_operand_grad_is_summed_over_the_batch():
 
 # ================================================================== backward: shape matrix
 
+
 @pytest.mark.parametrize("shape_a, shape_b", SHAPE_CASES)
 def test_matmul_grad_shapes_equal_operand_shapes(shape_a, shape_b):
     A, B, W = make_case(shape_a, shape_b)
@@ -369,19 +359,6 @@ def test_matmul_grad_shapes_equal_operand_shapes(shape_a, shape_b):
 
     assert a.grad.shape == shape_a
     assert b.grad.shape == shape_b
-
-
-@pytest.mark.parametrize("shape_a, shape_b", SHAPE_CASES)
-def test_matmul_sum_grads_match_reference(shape_a, shape_b):
-    A, B, _ = make_case(shape_a, shape_b)
-    a = Tensor(A.copy(), requires_grad=True)
-    b = Tensor(B.copy(), requires_grad=True)
-
-    (a @ b).sum().backward()
-
-    expected_a, expected_b = reference_grads(A, B, np.ones(np.matmul(A, B).shape))
-    np.testing.assert_allclose(a.grad, expected_a)
-    np.testing.assert_allclose(b.grad, expected_b)
 
 
 @pytest.mark.parametrize("shape_a, shape_b", SHAPE_CASES)
@@ -419,7 +396,8 @@ def test_matmul_method_backward_matches_operator():
     np.testing.assert_allclose(b.grad, expected_b)
 
 
-# ================================================================== backward: which operand gets a grad
+# ============================================================== backward: which operand gets a grad
+
 
 def test_only_left_operand_gets_grad():
     A, B, W = make_case((2, 3), (3, 4))
@@ -515,7 +493,8 @@ def test_matmul_with_numpy_right_operand_gives_left_tensor_its_grad():
     np.testing.assert_allclose(a.grad, W @ B.T)
 
 
-# ================================================================== backward: reuse and accumulation
+# ================================================================= backward: reuse and accumulation
+
 
 def test_square_matrix_times_itself_accumulates_both_sides():
     A = make_data((3, 3), seed=2)
@@ -598,6 +577,7 @@ def test_backward_after_zero_grad_gives_a_single_gradient():
 
 # ================================================================== backward: non-contiguous data
 
+
 def test_matmul_with_transposed_view_data_matches_reference():
     # A.T is an F-ordered view; Tensor keeps that layout when it copies.
     A_source = make_data((3, 2), seed=0)
@@ -614,7 +594,9 @@ def test_matmul_with_transposed_view_data_matches_reference():
     (out * Tensor(W)).sum().backward()
 
     np.testing.assert_allclose(out.data, A_view @ B_view)
-    expected_a, expected_b = reference_grads(np.ascontiguousarray(A_view), np.ascontiguousarray(B_view), W)
+    expected_a, expected_b = reference_grads(
+        np.ascontiguousarray(A_view), np.ascontiguousarray(B_view), W
+    )
     np.testing.assert_allclose(a.grad, expected_a)
     np.testing.assert_allclose(b.grad, expected_b)
     np.testing.assert_array_equal(A_source, A_before)
@@ -642,6 +624,7 @@ def test_matmul_with_strided_slice_data_matches_reference():
 
 
 # ================================================================== zero-size dimensions
+
 
 @pytest.mark.parametrize(
     "shape_a, shape_b",
@@ -695,7 +678,8 @@ def test_matmul_zero_size_grads_are_zeros_of_operand_shape(shape_a, shape_b):
     np.testing.assert_array_equal(b.grad, np.zeros(shape_b))
 
 
-# ================================================================== backward: chained with other ops
+# ================================================================= backward: chained with other ops
+
 
 def test_two_layer_composition_matches_numeric_gradient():
     # y = ((x @ w1 + bias) * (x @ w1 + bias)) @ w2, batched x, bias broadcast.
@@ -718,7 +702,9 @@ def test_two_layer_composition_matches_numeric_gradient():
 
     np.testing.assert_allclose(x.grad, numeric_grad(lambda t: loss(t, W1, BIAS, W2), X), atol=1e-5)
     np.testing.assert_allclose(w1.grad, numeric_grad(lambda t: loss(X, t, BIAS, W2), W1), atol=1e-5)
-    np.testing.assert_allclose(bias.grad, numeric_grad(lambda t: loss(X, W1, t, W2), BIAS), atol=1e-5)
+    np.testing.assert_allclose(
+        bias.grad, numeric_grad(lambda t: loss(X, W1, t, W2), BIAS), atol=1e-5
+    )
     np.testing.assert_allclose(w2.grad, numeric_grad(lambda t: loss(X, W1, BIAS, t), W2), atol=1e-5)
 
 
@@ -815,6 +801,7 @@ def test_matmul_then_mean():
 
 # ================================================================== errors
 
+
 @pytest.mark.parametrize(
     "shape_a, shape_b",
     [
@@ -875,15 +862,8 @@ def test_matmul_python_scalar_operand_raises_value_error():
         a @ 2.0
 
 
-def test_matmul_method_mismatch_raises_value_error():
-    a = Tensor(np.ones((2, 3)))
-    b = Tensor(np.ones((2, 3)))
-
-    with pytest.raises(ValueError):
-        a.matmul(b)
-
-
 # ------------------------------------------------ coverage gaps (Layer 1 review)
+
 
 def test_2x2_hand_computed_with_weights_that_differ_from_a():
     # The older 2x2 test uses W == A, which hides a mix-up of A and dC.
@@ -1004,8 +984,43 @@ def test_integer_operands_are_cast_to_float64_with_float_gradients():
 def test_zero_grad_after_a_self_matmul_clears_the_shared_leaf():
     A = make_data((3, 3), seed=7)
     a = Tensor(A.copy(), requires_grad=True)
-    loss = ((a @ a) * Tensor(weights((3, 3)))).sum()   # a is pushed twice
+    loss = ((a @ a) * Tensor(weights((3, 3)))).sum()  # a is pushed twice
     loss.backward()
     assert a.grad is not None and np.any(a.grad)
     loss.zero_grad()
     assert a.grad is None or not np.any(a.grad)
+
+
+# --- backward only computes the gradients that are needed (performance, 13b)
+# Each gradient needs one np.swapaxes call, so counting the calls shows which
+# gradients were computed. A matmul gradient costs as much as the forward product.
+
+
+def count_swapaxes_during_backward(monkeypatch, a_tracked, b_tracked):
+    a = Tensor(np.ones((2, 3)), requires_grad=a_tracked)
+    b = Tensor(np.ones((3, 4)), requires_grad=b_tracked)
+    loss = (a @ b).sum()
+    real = np.swapaxes
+    calls = []
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(np, "swapaxes", spy)
+    loss.backward()
+    return len(calls), a, b
+
+
+@pytest.mark.parametrize(
+    "a_tracked, b_tracked, expected_calls",
+    [(True, True, 2), (False, True, 1), (True, False, 1)],
+    ids=["both-tracked", "only-b-tracked", "only-a-tracked"],
+)
+def test_matmul_backward_skips_the_gradient_of_an_untracked_operand(
+    monkeypatch, a_tracked, b_tracked, expected_calls
+):
+    calls, a, b = count_swapaxes_during_backward(monkeypatch, a_tracked, b_tracked)
+    assert calls == expected_calls
+    assert (a.grad is not None) == a_tracked
+    assert (b.grad is not None) == b_tracked

@@ -47,29 +47,21 @@ The numerical gradient of relu is meaningless at its kink (x == 0), so relu
 data for numerical checks is kept at least 0.1 away from 0; the value at
 exactly 0 is checked by separate hand-computed tests.
 """
+
 import numpy as np
 import pytest
 
 from autograd.tensor import Tensor
+from tests.helpers import numeric_grad
 
 
 # ------------------------------------------------------------------ helpers
+
 
 def weights(shape):
     """Distinct constant weights; a 0-d shape gives 0.5 (not 1)."""
     size = int(np.prod(shape))
     return np.linspace(0.5, 2.0, size).reshape(shape)
-
-
-def numeric_grad(f, x, eps=1e-6):
-    """Central-difference gradient of the scalar function f at the array x."""
-    grad = np.zeros_like(x)
-    for idx in np.ndindex(*x.shape):
-        up, down = x.copy(), x.copy()
-        up[idx] += eps
-        down[idx] -= eps
-        grad[idx] = (f(up) - f(down)) / (2 * eps)
-    return grad
 
 
 def relu_safe_data(shape, seed):
@@ -141,6 +133,7 @@ def run_weighted(name, X, W):
 
 # ================================================================== forward
 
+
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("name", OP_NAMES)
 def test_forward_matches_numpy(name, shape):
@@ -201,6 +194,7 @@ def test_zero_size_forward_keeps_the_shape(name, shape):
 
 # ================================================================== graph wiring
 
+
 @pytest.mark.parametrize("requires_grad", [True, False], ids=["tracked", "untracked"])
 @pytest.mark.parametrize("name", OP_NAMES)
 def test_requires_grad_follows_input(name, requires_grad):
@@ -222,6 +216,7 @@ def test_is_wired_into_graph(name):
 
 
 # ================================================================== backward: shapes and reference
+
 
 @pytest.mark.parametrize("shape", SHAPES)
 @pytest.mark.parametrize("name", OP_NAMES)
@@ -277,6 +272,7 @@ def test_zero_size_grad_has_input_shape(name, shape):
 
 
 # ================================================================== backward: hand computed
+
 
 def test_relu_hand_computed():
     # x = [-2, -0.5, 0, 0.5, 3] -> relu = [0, 0, 0, 0.5, 3].
@@ -339,7 +335,8 @@ def test_hand_computed_2d_exp():
     np.testing.assert_allclose(x.grad, [[1.0, 4.0], [12.0, 4.0]])
 
 
-# ================================================================== backward: which input gets a grad
+# ================================================================ backward: which input gets a grad
+
 
 @pytest.mark.parametrize("name", OP_NAMES)
 def test_untracked_input_gets_no_grad(name):
@@ -355,7 +352,8 @@ def test_untracked_input_gets_no_grad(name):
     np.testing.assert_allclose(w.grad, reference_forward(name, C))
 
 
-# ================================================================== backward: reuse and accumulation
+# ================================================================= backward: reuse and accumulation
+
 
 @pytest.mark.parametrize("name", OP_NAMES)
 def test_same_input_through_the_op_twice_accumulates(name):
@@ -417,6 +415,7 @@ def test_backward_after_zero_grad_gives_a_single_gradient(name):
 
 # ================================================================== relu specifics
 
+
 def test_relu_at_exactly_zero_has_zero_gradient():
     x = Tensor(0.0, requires_grad=True)
 
@@ -466,6 +465,7 @@ def test_relu_minus_relu_of_negative_is_identity():
 
 # ================================================================== tanh specifics
 
+
 def test_tanh_saturates_for_large_inputs_without_nan():
     # tanh(+-20) rounds to +-1 in float64, so the slope 1 - tanh^2 is ~0.
     x = Tensor([-20.0, 20.0], requires_grad=True)
@@ -511,6 +511,7 @@ def test_tanh_is_odd_and_its_gradient_through_neg_is_flipped():
 
 
 # ================================================================== exp and log specifics
+
 
 def test_log_of_exp_is_identity_with_unit_slope():
     X = symmetric_data((2, 3), seed=7)
@@ -596,6 +597,7 @@ def test_row_wise_log_sum_exp_gradient_is_the_row_softmax():
 
 # ================================================================== chained with other ops
 
+
 @pytest.mark.parametrize("act", ["relu", "tanh"])
 def test_two_layer_mlp_matches_numeric_gradient(act):
     # y = act(x @ w1 + bias) @ w2, with a broadcast bias.
@@ -621,7 +623,9 @@ def test_two_layer_mlp_matches_numeric_gradient(act):
 
     np.testing.assert_allclose(x.grad, numeric_grad(lambda t: loss(t, W1, BIAS, W2), X), atol=1e-5)
     np.testing.assert_allclose(w1.grad, numeric_grad(lambda t: loss(X, t, BIAS, W2), W1), atol=1e-5)
-    np.testing.assert_allclose(bias.grad, numeric_grad(lambda t: loss(X, W1, t, W2), BIAS), atol=1e-5)
+    np.testing.assert_allclose(
+        bias.grad, numeric_grad(lambda t: loss(X, W1, t, W2), BIAS), atol=1e-5
+    )
     np.testing.assert_allclose(w2.grad, numeric_grad(lambda t: loss(X, W1, BIAS, t), W2), atol=1e-5)
 
 
@@ -667,7 +671,7 @@ def test_tanh_between_reshape_and_transpose():
 
     T = np.tanh(X.reshape(2, 3))
     assert x.grad.shape == (6,)
-    np.testing.assert_allclose(x.grad, (W.T * (1.0 - T ** 2)).reshape(6))
+    np.testing.assert_allclose(x.grad, (W.T * (1.0 - T**2)).reshape(6))
 
 
 def test_mean_of_exp():
@@ -689,7 +693,7 @@ def test_square_of_tanh():
     ((x.tanh() ** 2) * Tensor(W)).sum().backward()
 
     T = np.tanh(X)
-    np.testing.assert_allclose(x.grad, W * 2.0 * T * (1.0 - T ** 2))
+    np.testing.assert_allclose(x.grad, W * 2.0 * T * (1.0 - T**2))
 
 
 def test_log_of_a_product_is_a_sum_of_logs():
@@ -810,7 +814,7 @@ def test_relu_gradient_at_nan_is_silently_zero_and_infinities_follow_the_sign():
 
 def test_tracked_and_untracked_branches_together():
     x = Tensor([-1.0, 2.0], requires_grad=True)
-    c = Tensor([1.0, 2.0])                         # untracked leaf
+    c = Tensor([1.0, 2.0])  # untracked leaf
     (x.relu() + c.exp()).sum().backward()
     np.testing.assert_array_equal(x.grad, [0.0, 1.0])
     assert c.grad is None
@@ -839,7 +843,7 @@ def test_tanh_of_tanh_gradient_is_the_chain_rule_product():
     x = Tensor(data.copy(), requires_grad=True)
     (x.tanh().tanh() * Tensor(W)).sum().backward()
     inner = np.tanh(data)
-    expected = W * (1.0 - np.tanh(inner) ** 2) * (1.0 - inner ** 2)
+    expected = W * (1.0 - np.tanh(inner) ** 2) * (1.0 - inner**2)
     np.testing.assert_allclose(x.grad, expected)
 
 

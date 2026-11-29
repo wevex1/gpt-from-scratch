@@ -35,11 +35,13 @@ Note on shape asserts: accumulate_grad starts from zeros_like(data) and uses
 contribution makes `+=` raise instead. The direct unbroadcast tests are what
 pin the shape down, and the value asserts catch silently-wrong results.
 """
+
 import numpy as np
 import pytest
 
 import autograd.tensor as tensor_module
 from autograd.tensor import Tensor
+from tests.helpers import numeric_grad, sum_to_shape
 
 
 def unbroadcast(grad, shape):
@@ -51,27 +53,8 @@ def run_rule(out):
     out._backward()
 
 
-def reference_unbroadcast(g, shape):
-    """Independent reference: sum the stretched axes, then fit the shape."""
-    padded = (1,) * (g.ndim - len(shape)) + tuple(shape)
-    axes = tuple(
-        i for i, (p, s) in enumerate(zip(padded, g.shape)) if p == 1 and s != 1
-    )
-    return g.sum(axis=axes, keepdims=True).reshape(shape)
-
-
-def numeric_grad(f, x, eps=1e-6):
-    """Central-difference gradient of the scalar function f at the array x."""
-    grad = np.zeros_like(x)
-    for idx in np.ndindex(*x.shape):
-        up, down = x.copy(), x.copy()
-        up[idx] += eps
-        down[idx] -= eps
-        grad[idx] = (f(up) - f(down)) / (2 * eps)
-    return grad
-
-
 # ------------------------------------------------------------------ unbroadcast
+
 
 def test_unbroadcast_same_shape_is_unchanged():
     g = np.arange(12.0).reshape(3, 4)
@@ -153,7 +136,7 @@ def test_unbroadcast_matches_an_independent_reference(grad_shape, target):
     g = rng.standard_normal(grad_shape)
     out = unbroadcast(g, target)
     assert np.shape(out) == target
-    np.testing.assert_allclose(out, reference_unbroadcast(g, target))
+    np.testing.assert_allclose(out, sum_to_shape(g, target))
 
 
 def test_unbroadcast_zero_dim_gradient_to_scalar_keeps_the_value():
@@ -175,6 +158,7 @@ def test_unbroadcast_keeps_float64():
 
 
 # ------------------------------------------------------------- ops with broadcast
+
 
 def test_add_matrix_plus_row():
     a = Tensor(np.zeros((3, 4)), requires_grad=True)
@@ -227,7 +211,7 @@ def test_div_matrix_by_scalar_tensor():
     run_rule(a / b)
     np.testing.assert_allclose(a.grad, np.full((2, 2), 0.5))
     assert b.grad.shape == ()
-    assert b.grad == pytest.approx((-A / 2.0 ** 2).sum())
+    assert b.grad == pytest.approx((-A / 2.0**2).sum())
 
 
 def test_div_matrix_by_row():
@@ -236,7 +220,7 @@ def test_div_matrix_by_row():
     a, b = Tensor(A, requires_grad=True), Tensor(B, requires_grad=True)
     run_rule(a / b)
     np.testing.assert_allclose(a.grad, np.broadcast_to(1.0 / B, A.shape))
-    np.testing.assert_allclose(b.grad, (-A / B ** 2).sum(axis=0))
+    np.testing.assert_allclose(b.grad, (-A / B**2).sum(axis=0))
 
 
 @pytest.mark.parametrize(
@@ -281,10 +265,11 @@ def test_constant_operand_gets_no_grad_even_when_broadcast():
 # The reflected methods are called directly so these do not depend on how a
 # NumPy array on the left is dispatched (that is covered in test_tensor.py).
 
+
 def test_rsub_with_a_broadcast_operand():
-    O = np.full((2, 3, 4), 2.0)
+    left = np.full((2, 3, 4), 2.0)
     a = Tensor(np.zeros(4), requires_grad=True)
-    out = a.__rsub__(O)
+    out = a.__rsub__(left)
     assert out.shape == (2, 3, 4)
     run_rule(out)
     assert a.grad.shape == (4,)
@@ -292,24 +277,29 @@ def test_rsub_with_a_broadcast_operand():
 
 
 def test_rtruediv_with_a_broadcast_operand():
-    O = np.full((2, 3, 4), 2.0)
+    left = np.full((2, 3, 4), 2.0)
     A = np.array([1.0, 2.0, 4.0, 8.0])
     a = Tensor(A, requires_grad=True)
-    out = a.__rtruediv__(O)
+    out = a.__rtruediv__(left)
     assert out.shape == (2, 3, 4)
     run_rule(out)
     assert a.grad.shape == (4,)
-    np.testing.assert_allclose(a.grad, (-O / A ** 2).sum(axis=(0, 1)))
+    np.testing.assert_allclose(a.grad, (-left / A**2).sum(axis=(0, 1)))
 
 
-def test_rsub_constant_left_operand_gets_no_grad():
-    O = np.full((2, 3), 2.0)
+def test_rsub_gradient_is_summed_over_the_leading_axis_of_the_left_operand():
+    # Was named "..._left_operand_gets_no_grad" but only checked a shape. The
+    # constant is created inside __rsub__ and never exposed, so what can be
+    # asserted is the gradient of the tracked operand: -1 per row, 2 rows.
+    left = np.full((2, 3), 2.0)
     a = Tensor(np.zeros(3), requires_grad=True)
-    run_rule(a.__rsub__(O))
+    run_rule(a.__rsub__(left))
     assert a.grad.shape == (3,)
+    np.testing.assert_allclose(a.grad, np.full(3, -2.0))
 
 
 # ------------------------------------------------------ fan-out and end to end
+
 
 def test_fanout_broadcast_operand_accumulates():
     A = np.arange(1.0, 7.0).reshape(2, 3)
@@ -392,9 +382,7 @@ def test_add_and_sub_pass_a_non_uniform_upstream_gradient_through():
     [lambda a, b: a + b, lambda a, b: a - b, lambda a, b: a * b, lambda a, b: a / b],
     ids=["add", "sub", "mul", "div"],
 )
-@pytest.mark.parametrize(
-    "shape_a, shape_b", [((3, 4), (5,)), ((2, 3), (3, 2)), ((3, 4), (4, 3))]
-)
+@pytest.mark.parametrize("shape_a, shape_b", [((3, 4), (5,)), ((2, 3), (3, 2)), ((3, 4), (4, 3))])
 def test_incompatible_shapes_raise_value_error_in_the_forward_pass(op, shape_a, shape_b):
     a = Tensor(np.ones(shape_a), requires_grad=True)
     b = Tensor(np.ones(shape_b), requires_grad=True)
@@ -403,6 +391,7 @@ def test_incompatible_shapes_raise_value_error_in_the_forward_pass(op, shape_a, 
 
 
 # --- the same broadcast tensor used more than once
+
 
 def test_broadcast_vector_added_to_itself_accumulates_both_uses():
     b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
@@ -421,7 +410,7 @@ def test_broadcast_operand_visited_before_and_after_its_consumer():
 
 def test_broadcast_operand_pushed_twice_onto_the_traversal_stack():
     # b + a*b : the broadcast operand b is reached first from the sum, then
-    # again from the product, which is the double-visit path of build_order.
+    # again from the product, which is the double-visit path of _build_order.
     a = Tensor(A23.copy(), requires_grad=True)
     b = Tensor([1.0, 2.0, 3.0], requires_grad=True)
     (b + a * b).sum().backward()
@@ -443,6 +432,7 @@ def test_zero_grad_then_backward_rebuilds_broadcast_leaf_grads():
 
 # --- pow with an array exponent (the result is wider than the operand)
 
+
 def test_pow_with_an_array_exponent_unbroadcasts_the_base_gradient():
     base = np.array([1.0, 2.0, 3.0, 4.0])
     a = Tensor(base.copy(), requires_grad=True)
@@ -450,10 +440,11 @@ def test_pow_with_an_array_exponent_unbroadcasts_the_base_gradient():
     assert out.shape == (3, 4)
     run_rule(out)
     assert a.grad.shape == (4,)
-    np.testing.assert_allclose(a.grad, 3 * 2.0 * base)   # 3 rows, d/da a**2 = 2a
+    np.testing.assert_allclose(a.grad, 3 * 2.0 * base)  # 3 rows, d/da a**2 = 2a
 
 
 # --- unbroadcast corner cases
+
 
 @pytest.mark.parametrize(
     "grad_shape, target",

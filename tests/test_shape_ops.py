@@ -38,6 +38,7 @@ Backward tests weight the output by a constant tensor W before summing, so
 each output element has a different gradient. With plain .sum() every
 gradient is 1 and a wrong reshape or a wrong permutation would go unnoticed.
 """
+
 import numpy as np
 import pytest
 
@@ -57,6 +58,7 @@ def weights(shape):
 
 
 # ================================================================== reshape: forward
+
 
 @pytest.mark.parametrize(
     "shape",
@@ -119,6 +121,7 @@ def test_reshape_is_wired_into_graph():
 
 # ================================================================= reshape: backward
 
+
 def test_reshape_grad_has_input_shape():
     x = make()
     x.reshape((4, 3)).sum().backward()
@@ -168,6 +171,7 @@ def test_reshape_inside_a_computation():
 
 
 # ================================================================ transpose: forward
+
 
 def test_transpose_2d_default_matches_numpy():
     out = make().transpose()
@@ -239,6 +243,7 @@ def test_transpose_is_wired_into_graph():
 
 # =============================================================== transpose: backward
 
+
 def test_transpose_grad_has_input_shape():
     x = make()
     x.transpose().sum().backward()
@@ -253,9 +258,7 @@ def test_transpose_2d_backward_transposes_the_weights():
     np.testing.assert_allclose(x.grad, w.T)
 
 
-@pytest.mark.parametrize(
-    "axes", [(1, 0, 2), (0, 2, 1), (2, 0, 1), (1, 2, 0), None, (-1, 0, 1)]
-)
+@pytest.mark.parametrize("axes", [(1, 0, 2), (0, 2, 1), (2, 0, 1), (1, 2, 0), None, (-1, 0, 1)])
 def test_transpose_3d_backward_uses_the_inverse_permutation(axes):
     # out = transpose(x, axes). x[i, j, k] lands somewhere in out, and
     # x.grad[i, j, k] is the weight at that spot. Equivalently, x.grad is the
@@ -308,6 +311,7 @@ def test_transpose_inside_a_computation():
 
 # ================================================================= both together
 
+
 def test_reshape_then_transpose_backward():
     # x (3, 4) -> reshape (2, 6) -> transpose (6, 2); weights are on the last shape.
     w = weights((6, 2))
@@ -326,10 +330,16 @@ def test_transpose_then_reshape_backward():
 
 # ======================================================== audit additions: reshape
 
+
 @pytest.mark.parametrize(
     "in_shape, out_shape",
-    [((1, 12), (12,)), ((3, 4), (3, 1, 4)), ((12, 1), (3, 4)), ((3, 4), (1, 1, 12)),
-     ((2, 1, 6), (12, 1))],
+    [
+        ((1, 12), (12,)),
+        ((3, 4), (3, 1, 4)),
+        ((12, 1), (3, 4)),
+        ((3, 4), (1, 1, 12)),
+        ((2, 1, 6), (12, 1)),
+    ],
 )
 def test_reshape_backward_with_size_one_axes(in_shape, out_shape):
     # A reshape that forgets to reshape the gradient can slip through unbroadcast
@@ -367,6 +377,7 @@ def test_reshape_untracked_operand_gets_no_grad():
 
 
 # ====================================================== audit additions: transpose
+
 
 def test_transpose_node_grad_keeps_its_own_shape():
     x = make()
@@ -411,6 +422,7 @@ def test_transpose_with_a_size_one_axis():
 
 
 # ------------------------------------------------ coverage gaps (Layer 1 review)
+
 
 def test_transpose_of_a_real_zero_dim_tensor():
     x = Tensor(5.0, requires_grad=True)
@@ -466,6 +478,7 @@ def test_zero_size_tensor_reshape_transpose_and_gradient_shapes():
 
 # --- chains: forward values (the old chain tests only checked gradients)
 
+
 def test_transpose_then_reshape_forward_values():
     out = make().transpose().reshape((12,))
     np.testing.assert_array_equal(out.data, X2.T.ravel())
@@ -500,6 +513,7 @@ def test_reshape_transpose_reshape_transpose_chain_gradient():
 
 
 # --- the same node consumed twice, and intermediate node gradients
+
 
 def test_reshape_output_used_twice_accumulates_into_the_input():
     x = make()

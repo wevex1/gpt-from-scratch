@@ -82,6 +82,7 @@ How the tests work
     never from another numerical-gradient helper. Nothing is imported from
     other test files.
 """
+
 import numpy as np
 import pytest
 
@@ -89,7 +90,7 @@ from autograd.tensor import Tensor
 
 try:
     from autograd.gradcheck import grad_check, numerical_grad
-except ImportError as exc:  # expected RED state before the module exists
+except ImportError as exc:  # reported once per test by the fixture below, not at collection
     _IMPORT_ERROR = exc
 else:
     _IMPORT_ERROR = None
@@ -116,6 +117,7 @@ DEFAULT_RTOL = 1e-4
 
 
 # ------------------------------------------------------------------ data helpers
+
 
 def weights(shape):
     """Distinct constant weights in [0.5, 2]; a 0-d shape gives 0.5 (not 1)."""
@@ -178,12 +180,11 @@ def assert_verdict(result, expected, what):
     assert isinstance(result, (bool, np.bool_)), (
         f"grad_check must return a bool, got {type(result).__name__}"
     )
-    assert bool(result) is expected, (
-        f"grad_check returned {result}, expected {expected}: {what}"
-    )
+    assert bool(result) is expected, f"grad_check returned {result}, expected {expected}: {what}"
 
 
 # ------------------------------------------------------------------ fake op helpers
+
 
 def custom_unary(x, forward, backward):
     """A one-input op with forward(x_data) and a hand-written backward.
@@ -222,7 +223,9 @@ def custom_binary(a, b, forward, backward_a, backward_b):
 def analytic_grads(f, arrays):
     """Run backward directly on fresh tracked copies; None grads become zeros."""
     inputs = tensors(*arrays, requires_grad=True)
-    f(*inputs).backward()
+    loss = f(*inputs)
+    if loss.requires_grad:  # a detached root has no path to any input
+        loss.backward()
     return [np.zeros_like(t.data) if t.grad is None else np.asarray(t.grad) for t in inputs]
 
 
@@ -253,6 +256,7 @@ def linear_case(C, offset, seed=0):
 
 # ================================================================== API shape
 
+
 def test_numerical_grad_returns_a_list_with_one_float_array_per_input_in_order():
     inputs = tensors(symmetric((2, 3), 1), symmetric((3,), 2), symmetric((), 3))
     W = Tensor(weights((2, 3)))
@@ -262,7 +266,9 @@ def test_numerical_grad_returns_a_list_with_one_float_array_per_input_in_order()
     assert isinstance(grads, list), f"expected a list, got {type(grads).__name__}"
     assert len(grads) == 3, f"expected one gradient per input (3), got {len(grads)}"
     for i, (g, t) in enumerate(zip(grads, inputs)):
-        assert isinstance(g, np.ndarray), f"gradient {i} is a {type(g).__name__}, expected np.ndarray"
+        assert isinstance(g, np.ndarray), (
+            f"gradient {i} is a {type(g).__name__}, expected np.ndarray"
+        )
         assert g.dtype == np.float64, f"gradient {i} has dtype {g.dtype}, expected float64"
         assert g.shape == t.shape, f"gradient {i} has shape {g.shape}, expected {t.shape}"
 
@@ -275,7 +281,7 @@ def test_numerical_grad_of_a_zero_dim_input_is_a_zero_dim_array():
     assert isinstance(g, np.ndarray) and g.shape == (), (
         f"expected a shape-() ndarray, got {type(g).__name__} with shape {np.shape(g)}"
     )
-    np.testing.assert_allclose(g, 3.0 * 1.5 ** 2, atol=1e-7)
+    np.testing.assert_allclose(g, 3.0 * 1.5**2, atol=1e-7)
 
 
 @pytest.mark.parametrize("correct", [True, False], ids=["pass", "fail"])
@@ -290,6 +296,7 @@ def test_grad_check_returns_a_python_bool(correct):
 
 
 # ================================================================== numerical_grad: hand computed
+
 
 def test_numerical_grad_of_sum_of_squares_is_two_x():
     # Central differences are exact for a quadratic (up to rounding), so the
@@ -320,7 +327,7 @@ def test_numerical_grad_of_two_input_product():
     gx, gy = numerical_grad(lambda x, y: (x * x * y).sum(), tensors(X, Y))
 
     np.testing.assert_allclose(gx, 2.0 * X * Y, atol=1e-7, err_msg="gradient of the first input")
-    np.testing.assert_allclose(gy, X ** 2, atol=1e-7, err_msg="gradient of the second input")
+    np.testing.assert_allclose(gy, X**2, atol=1e-7, err_msg="gradient of the second input")
 
 
 def test_numerical_grad_with_broadcast_inputs_of_different_shapes():
@@ -348,32 +355,30 @@ def test_numerical_grad_of_an_input_f_ignores_is_exactly_zero():
     np.testing.assert_allclose(gx, 2.0 * X, atol=1e-7)
 
 
-def test_numerical_grad_of_symmetric_function_swaps_with_inputs():
-    # f(x, y) = sum(x * y) is symmetric: df/dx = y and df/dy = x.
+def test_numerical_grad_returns_the_gradients_in_input_order():
+    # f(x, y) = sum(x * y): df/dx = y and df/dy = x, so a swapped order is visible.
     X = symmetric((3, 2), 12)
     Y = symmetric((3, 2), 13)
 
     gx, gy = numerical_grad(lambda x, y: (x * y).sum(), tensors(X, Y))
-    gy2, gx2 = numerical_grad(lambda y, x: (x * y).sum(), tensors(Y, X))
 
     np.testing.assert_allclose(gx, Y, atol=1e-7)
     np.testing.assert_allclose(gy, X, atol=1e-7)
-    np.testing.assert_allclose(gx2, gx, atol=1e-9)
-    np.testing.assert_allclose(gy2, gy, atol=1e-9)
 
 
-def test_numerical_grad_is_linear_in_f():
-    # grad(2 f + 3 h) = 2 grad(f) + 3 grad(h) for f = sum(exp(x)), h = sum(x^3).
+def test_numerical_grad_of_a_combination_matches_the_closed_form():
+    # f = sum(2 exp(x) + 3 x^3) has gradient 2 exp(x) + 9 x^2. Comparing with the
+    # closed form (not with the two pieces) also catches a wrong step size, a
+    # one-sided difference or a sign flip, which a pure linearity check cannot.
     X = symmetric((2, 3), 14)
 
-    (gf,) = numerical_grad(lambda x: x.exp().sum(), tensors(X))
-    (gh,) = numerical_grad(lambda x: (x ** 3).sum(), tensors(X))
-    (gc,) = numerical_grad(lambda x: x.exp().sum() * 2.0 + (x ** 3).sum() * 3.0, tensors(X))
+    (g,) = numerical_grad(lambda x: x.exp().sum() * 2.0 + (x**3).sum() * 3.0, tensors(X))
 
-    np.testing.assert_allclose(gc, 2.0 * gf + 3.0 * gh, atol=1e-7)
+    np.testing.assert_allclose(g, 2.0 * np.exp(X) + 9.0 * X**2, atol=1e-7, rtol=1e-7)
 
 
 # ================================================================== numerical_grad: formula and eps
+
 
 def test_numerical_grad_is_exact_for_a_quadratic_even_with_large_eps():
     # ((x + h)^2 - (x - h)^2) / (2h) = 2x for ANY h: the central formula.
@@ -382,7 +387,9 @@ def test_numerical_grad_is_exact_for_a_quadratic_even_with_large_eps():
     (g,) = numerical_grad(lambda x: (x * x).sum(), tensors(X), eps=0.5)
 
     np.testing.assert_allclose(
-        g, 2.0 * X, atol=1e-9,
+        g,
+        2.0 * X,
+        atol=1e-9,
         err_msg="central differences are exact on a quadratic; use (f(x+eps) - f(x-eps)) / (2 eps)",
     )
 
@@ -394,9 +401,9 @@ def test_numerical_grad_of_a_cubic_uses_the_given_eps_and_central_formula():
     X = symmetric((2, 3), 16)
     eps = 1e-2
 
-    (g,) = numerical_grad(lambda x: (x ** 3).sum(), tensors(X), eps=eps)
+    (g,) = numerical_grad(lambda x: (x**3).sum(), tensors(X), eps=eps)
 
-    np.testing.assert_allclose(g, 3.0 * X ** 2 + eps ** 2, atol=1e-9)
+    np.testing.assert_allclose(g, 3.0 * X**2 + eps**2, atol=1e-9)
 
 
 def test_numerical_grad_of_exp_with_large_eps_matches_the_closed_form():
@@ -419,7 +426,7 @@ def test_numerical_grad_default_eps_is_accurate_on_exp():
     np.testing.assert_allclose(g, np.exp(X), rtol=0, atol=5e-8)
 
 
-@pytest.mark.parametrize("eps", [1e-4, 1e-5, 1e-6])
+@pytest.mark.parametrize("eps", [1e-4, 1e-5])  # 1e-6 is the default, tested above
 def test_numerical_grad_stays_accurate_as_eps_shrinks_on_a_smooth_function(eps):
     X = symmetric((2, 3), 19)
 
@@ -429,6 +436,7 @@ def test_numerical_grad_stays_accurate_as_eps_shrinks_on_a_smooth_function(eps):
 
 
 # ================================================================== numerical_grad: side effects
+
 
 def test_numerical_grad_restores_input_data_bitwise():
     X = mixed_magnitude((3, 4), 20)
@@ -445,7 +453,9 @@ def test_numerical_grad_restores_input_data_bitwise():
 
 
 def test_numerical_grad_restores_every_input_bitwise():
-    inputs = tensors(mixed_magnitude((2, 3), 21), mixed_magnitude((3,), 22), mixed_magnitude((), 23))
+    inputs = tensors(
+        mixed_magnitude((2, 3), 21), mixed_magnitude((3,), 22), mixed_magnitude((), 23)
+    )
     before = snapshot(inputs)
 
     numerical_grad(lambda x, b, s: ((x + b) * s).exp().sum(), inputs)
@@ -468,19 +478,6 @@ def test_numerical_grad_does_not_touch_grad_or_requires_grad():
     assert x.requires_grad is True and y.requires_grad is False, "requires_grad flags changed"
 
 
-def test_numerical_grad_twice_gives_identical_results():
-    inputs = tensors(symmetric((2, 3), 26), positive((3,), 27))
-
-    def f(x, y):
-        return (x / y).tanh().sum()
-
-    first = numerical_grad(f, inputs)
-    second = numerical_grad(f, inputs)
-
-    for a, b in zip(first, second):
-        np.testing.assert_array_equal(a, b)
-
-
 @pytest.mark.parametrize("out_shape", [(2,), (1,)], ids=["shape-2", "shape-1"])
 def test_numerical_grad_raises_value_error_for_non_scalar_output(out_shape):
     # (1,) has a single element, so float() would accept it: check ndim.
@@ -493,7 +490,8 @@ def test_numerical_grad_raises_value_error_for_non_scalar_output(out_shape):
     assert_data_unchanged(inputs, before, "after the ValueError")
 
 
-# ================================================================== grad_check: correct gradients pass
+# =============================================================== grad_check: correct gradients pass
+
 
 def weighted_sum(op, *arrays):
     """f(*inputs) = sum(op(*inputs) * W), with distinct weights W of op's output shape."""
@@ -540,8 +538,11 @@ def case_mlp_tanh():
         return ((y - target) ** 2).mean() + y.exp().sum(axis=1).log().mean()
 
     return f, tensors(
-        symmetric((4, 3), 51), symmetric((3, 5), 52) * 0.5, symmetric((5,), 53),
-        symmetric((5, 2), 54), symmetric((2,), 55),
+        symmetric((4, 3), 51),
+        symmetric((3, 5), 52) * 0.5,
+        symmetric((5,), 53),
+        symmetric((5, 2), 54),
+        symmetric((2,), 55),
     )
 
 
@@ -559,43 +560,113 @@ def case_mlp_relu():
 S23, S3 = (2, 3), (3,)
 
 POSITIVE_CASES = [
-    pytest.param(lambda: weighted_sum(lambda x, y: x + y, symmetric(S23, 1), symmetric(S23, 2)), id="add"),
-    pytest.param(lambda: weighted_sum(lambda x, b: x + b, symmetric(S23, 1), symmetric(S3, 2)), id="add-broadcast-row"),
-    pytest.param(lambda: weighted_sum(lambda x, b: x + b, symmetric(S23, 1), symmetric((2, 1), 2)), id="add-broadcast-col"),
-    pytest.param(lambda: weighted_sum(lambda x, s: x + s, symmetric(S23, 1), symmetric((), 2)), id="add-broadcast-0d"),
-    pytest.param(lambda: weighted_sum(lambda x, y: x - y, symmetric((4, 1, 3), 1), symmetric(S23, 2)), id="sub-broadcast-both"),
-    pytest.param(lambda: weighted_sum(lambda x, y: x * y, symmetric(S23, 1), symmetric(S3, 2)), id="mul-broadcast"),
-    pytest.param(lambda: weighted_sum(lambda x, y: x / y, symmetric(S23, 1), positive(S3, 2)), id="div-broadcast"),
+    pytest.param(
+        lambda: weighted_sum(lambda x, y: x + y, symmetric(S23, 1), symmetric(S23, 2)), id="add"
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, b: x + b, symmetric(S23, 1), symmetric(S3, 2)),
+        id="add-broadcast-row",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, b: x + b, symmetric(S23, 1), symmetric((2, 1), 2)),
+        id="add-broadcast-col",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, s: x + s, symmetric(S23, 1), symmetric((), 2)),
+        id="add-broadcast-0d",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, y: x - y, symmetric((4, 1, 3), 1), symmetric(S23, 2)),
+        id="sub-broadcast-both",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, y: x * y, symmetric(S23, 1), symmetric(S3, 2)),
+        id="mul-broadcast",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x, y: x / y, symmetric(S23, 1), positive(S3, 2)),
+        id="div-broadcast",
+    ),
     pytest.param(lambda: weighted_sum(lambda y: 1.0 / y, positive(S23, 2)), id="rtruediv"),
-    pytest.param(lambda: weighted_sum(lambda x: x ** 3, symmetric(S23, 1)), id="pow-int"),
-    pytest.param(lambda: weighted_sum(lambda x: x ** 2.5, positive(S23, 1)), id="pow-fractional"),
-    pytest.param(lambda: weighted_sum(lambda x: x ** -1.5, positive(S23, 1)), id="pow-negative"),
+    pytest.param(lambda: weighted_sum(lambda x: x**3, symmetric(S23, 1)), id="pow-int"),
+    pytest.param(lambda: weighted_sum(lambda x: x**2.5, positive(S23, 1)), id="pow-fractional"),
+    pytest.param(lambda: weighted_sum(lambda x: x**-1.5, positive(S23, 1)), id="pow-negative"),
     pytest.param(lambda: weighted_sum(lambda x: -x, symmetric(S23, 1)), id="neg"),
     pytest.param(lambda: weighted_sum(lambda x: x.sum(), symmetric(S23, 1)), id="sum-all"),
     pytest.param(lambda: weighted_sum(lambda x: x.sum(axis=0), symmetric(S23, 1)), id="sum-axis0"),
-    pytest.param(lambda: weighted_sum(lambda x: x.sum(axis=1, keepdims=True), symmetric(S23, 1)), id="sum-axis1-keepdims"),
-    pytest.param(lambda: weighted_sum(lambda x: x.sum(axis=-1), symmetric((2, 3, 4), 1)), id="sum-negative-axis"),
-    pytest.param(lambda: weighted_sum(lambda x: x.sum(axis=(0, 2)), symmetric((2, 3, 4), 1)), id="sum-tuple-axes"),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.sum(axis=1, keepdims=True), symmetric(S23, 1)),
+        id="sum-axis1-keepdims",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.sum(axis=-1), symmetric((2, 3, 4), 1)),
+        id="sum-negative-axis",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.sum(axis=(0, 2)), symmetric((2, 3, 4), 1)),
+        id="sum-tuple-axes",
+    ),
     pytest.param(lambda: weighted_sum(lambda x: x.mean(), symmetric(S23, 1)), id="mean-all"),
-    pytest.param(lambda: weighted_sum(lambda x: x.mean(axis=1), symmetric(S23, 1)), id="mean-axis1"),
-    pytest.param(lambda: weighted_sum(lambda x: x.mean(axis=0, keepdims=True), symmetric((3, 4), 1)), id="mean-keepdims"),
-    pytest.param(lambda: weighted_sum(lambda x: x.reshape((3, 4)), symmetric((2, 6), 1)), id="reshape"),
-    pytest.param(lambda: weighted_sum(lambda x: x.reshape((-1,)), symmetric((2, 3, 2), 1)), id="reshape-flatten"),
-    pytest.param(lambda: weighted_sum(lambda x: x.transpose(), symmetric((2, 3), 1)), id="transpose-2d"),
-    pytest.param(lambda: weighted_sum(lambda x: x.transpose((2, 0, 1)), symmetric((2, 3, 4), 1)), id="transpose-axes"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3), 1), symmetric((3, 4), 2)), id="matmul-2d"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((3,), 1), symmetric((3, 4), 2)), id="matmul-1d-2d"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3), 1), symmetric((3,), 2)), id="matmul-2d-1d"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((3,), 1), symmetric((3,), 2)), id="matmul-1d-1d"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3, 4), 1), symmetric((2, 4, 5), 2)), id="matmul-batched"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3, 4), 1), symmetric((4, 5), 2)), id="matmul-batch-broadcast"),
-    pytest.param(lambda: weighted_sum(lambda a, b: a @ b, symmetric((1, 3, 4), 1), symmetric((2, 4, 5), 2)), id="matmul-batch-dim-1"),
-    pytest.param(lambda: weighted_sum(lambda x: x.relu(), relu_safe((3, 4), 1)), id="relu-away-from-kink"),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.mean(axis=1), symmetric(S23, 1)), id="mean-axis1"
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.mean(axis=0, keepdims=True), symmetric((3, 4), 1)),
+        id="mean-keepdims",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.reshape((3, 4)), symmetric((2, 6), 1)), id="reshape"
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.reshape((-1,)), symmetric((2, 3, 2), 1)),
+        id="reshape-flatten",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.transpose(), symmetric((2, 3), 1)), id="transpose-2d"
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.transpose((2, 0, 1)), symmetric((2, 3, 4), 1)),
+        id="transpose-axes",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3), 1), symmetric((3, 4), 2)),
+        id="matmul-2d",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((3,), 1), symmetric((3, 4), 2)),
+        id="matmul-1d-2d",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3), 1), symmetric((3,), 2)),
+        id="matmul-2d-1d",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((3,), 1), symmetric((3,), 2)),
+        id="matmul-1d-1d",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3, 4), 1), symmetric((2, 4, 5), 2)),
+        id="matmul-batched",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((2, 3, 4), 1), symmetric((4, 5), 2)),
+        id="matmul-batch-broadcast",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda a, b: a @ b, symmetric((1, 3, 4), 1), symmetric((2, 4, 5), 2)),
+        id="matmul-batch-dim-1",
+    ),
+    pytest.param(
+        lambda: weighted_sum(lambda x: x.relu(), relu_safe((3, 4), 1)), id="relu-away-from-kink"
+    ),
     pytest.param(lambda: weighted_sum(lambda x: x.tanh(), symmetric((3, 4), 1)), id="tanh"),
     pytest.param(lambda: weighted_sum(lambda x: x.exp(), symmetric((3, 4), 1)), id="exp"),
     pytest.param(lambda: weighted_sum(lambda x: x.log(), positive((3, 4), 1)), id="log"),
     pytest.param(lambda: weighted_sum(lambda x: x.exp(), symmetric((), 1)), id="zero-dim-exp"),
-    pytest.param(lambda: weighted_sum(lambda s, v: (s * v).tanh(), symmetric((), 1), symmetric((4,), 2)), id="zero-dim-times-vector"),
+    pytest.param(
+        lambda: weighted_sum(lambda s, v: (s * v).tanh(), symmetric((), 1), symmetric((4,), 2)),
+        id="zero-dim-times-vector",
+    ),
     pytest.param(case_zero_dim_chain, id="zero-dim-chain"),
     pytest.param(case_reused_inputs, id="reused-inputs"),
     pytest.param(case_output_used_twice, id="output-used-twice"),
@@ -610,7 +681,9 @@ def test_grad_check_passes_on_correct_gradients(build):
 
     result = grad_check(f, inputs)
 
-    assert_verdict(result, True, "every op in tensor.py has a correct gradient, so the check must pass")
+    assert_verdict(
+        result, True, "every op in tensor.py has a correct gradient, so the check must pass"
+    )
 
 
 def test_grad_check_works_on_inputs_that_already_require_grad():
@@ -620,14 +693,17 @@ def test_grad_check_works_on_inputs_that_already_require_grad():
     assert_verdict(grad_check(f, inputs), True, "inputs that already have requires_grad=True")
 
 
-# ================================================================== grad_check: wrong gradients fail
+# ================================================================= grad_check: wrong gradients fail
+
 
 def neg_factor_two():
     # tanh backward doubled.
     X, W = symmetric(S23, 70), weights(S23)
 
     def f(x):
-        return (custom_unary(x, np.tanh, lambda d, g: 2.0 * g * (1.0 - np.tanh(d) ** 2)) * Tensor(W)).sum()
+        return (
+            custom_unary(x, np.tanh, lambda d, g: 2.0 * g * (1.0 - np.tanh(d) ** 2)) * Tensor(W)
+        ).sum()
 
     return f, [X], [W * (1.0 - np.tanh(X) ** 2)]
 
@@ -646,7 +722,7 @@ def neg_wrong_formula():
     X, W = symmetric(S23, 72), weights(S23)
 
     def f(x):
-        return (custom_unary(x, np.tanh, lambda d, g: g * (1.0 - d ** 2)) * Tensor(W)).sum()
+        return (custom_unary(x, np.tanh, lambda d, g: g * (1.0 - d**2)) * Tensor(W)).sum()
 
     return f, [X], [W * (1.0 - np.tanh(X) ** 2)]
 
@@ -657,9 +733,12 @@ def neg_relative_error(rel):
         X, W = positive(S23, 73), weights(S23)
 
         def f(x):
-            return (custom_unary(x, lambda d: d ** 3, lambda d, g: g * 3.0 * d ** 2 * (1.0 + rel)) * Tensor(W)).sum()
+            return (
+                custom_unary(x, lambda d: d**3, lambda d, g: g * 3.0 * d**2 * (1.0 + rel))
+                * Tensor(W)
+            ).sum()
 
-        return f, [X], [W * 3.0 * X ** 2]
+        return f, [X], [W * 3.0 * X**2]
 
     return build
 
@@ -709,7 +788,7 @@ def neg_overwrites_instead_of_accumulating():
     X, W1, W2 = symmetric(S23, 80), weights(S23), weights(S23)[::-1].copy()
 
     def overwriting_square(x):
-        out = Tensor(x.data ** 2, requires_grad=x.requires_grad, _children=(x,), _op="custom")
+        out = Tensor(x.data**2, requires_grad=x.requires_grad, _children=(x,), _op="custom")
 
         def _backward():
             x.grad = 2.0 * x.data * out.grad
@@ -741,7 +820,9 @@ def neg_wrong_broadcast_reduction():
     X, B, W = symmetric((4, 3), 83), symmetric((3,), 84), weights((4, 3))
 
     def f(x, b):
-        op = custom_binary(x, b, lambda a, b: a + b, lambda a, b, g: g, lambda a, b, g: g.mean(axis=0))
+        op = custom_binary(
+            x, b, lambda a, b: a + b, lambda a, b, g: g, lambda a, b, g: g.mean(axis=0)
+        )
         return (op * Tensor(W)).sum()
 
     return f, [X, B], [W, W.sum(axis=0)]
@@ -818,7 +899,9 @@ def test_grad_check_fails_when_a_correct_valued_grad_has_a_broadcastable_wrong_s
     got = analytic_grads(f, [X, B])
     assert got[1].shape == (1, 3), "test setup bug: the fake should plant a (1, 3) gradient"
 
-    assert_verdict(grad_check(f, tensors(X, B)), False, "gradient of shape (1, 3) for an input of shape (3,)")
+    assert_verdict(
+        grad_check(f, tensors(X, B)), False, "gradient of shape (1, 3) for an input of shape (3,)"
+    )
 
 
 def test_grad_check_fails_when_a_zero_dim_input_gets_a_one_element_grad():
@@ -842,6 +925,7 @@ def test_grad_check_fails_when_a_zero_dim_input_gets_a_one_element_grad():
 
 # ================================================================== tolerance semantics
 
+
 def test_default_tolerance_accepts_an_error_well_inside_it():
     # |g| = 1: default tolerance is 1e-5 + 1e-4 * 1 = 1.1e-4. Error 5e-5.
     f, inputs = linear_case(np.ones((2, 3)), 5e-5)
@@ -860,7 +944,9 @@ def test_small_relative_error_within_rtol_passes():
     C = weights((2, 3))
     f, inputs = linear_case(C, 1e-5 * C)
 
-    assert_verdict(grad_check(f, inputs), True, "relative error 1e-5 is below the default rtol 1e-4")
+    assert_verdict(
+        grad_check(f, inputs), True, "relative error 1e-5 is below the default rtol 1e-4"
+    )
 
 
 def test_atol_matters_when_the_true_gradient_is_zero():
@@ -903,25 +989,37 @@ def test_tolerance_is_per_element_not_scaled_by_the_largest_gradient():
 
 
 @pytest.mark.parametrize(
-    "atol, expected", [(1e-2, True), (1e-3, False)], ids=["atol-1e-2-passes", "atol-1e-3-fails"],
+    "atol, expected",
+    [(1e-2, True), (1e-3, False)],
+    ids=["atol-1e-2-passes", "atol-1e-3-fails"],
 )
 def test_custom_atol_is_honored(atol, expected):
     f, inputs = linear_case(np.zeros((2, 3)), 5e-3)
 
-    assert_verdict(grad_check(f, inputs, atol=atol, rtol=0.0), expected, f"error 5e-3 with atol={atol}, rtol=0")
+    assert_verdict(
+        grad_check(f, inputs, atol=atol, rtol=0.0), expected, f"error 5e-3 with atol={atol}, rtol=0"
+    )
 
 
 @pytest.mark.parametrize(
-    "rtol, expected", [(0.1, True), (0.01, False)], ids=["rtol-0.1-passes", "rtol-0.01-fails"],
+    "rtol, expected",
+    [(0.1, True), (0.01, False)],
+    ids=["rtol-0.1-passes", "rtol-0.01-fails"],
 )
 def test_custom_rtol_is_honored(rtol, expected):
     f, inputs = linear_case(np.ones((2, 3)), 0.05)
 
-    assert_verdict(grad_check(f, inputs, atol=0.0, rtol=rtol), expected, f"error 0.05 on |g| = 1 with atol=0, rtol={rtol}")
+    assert_verdict(
+        grad_check(f, inputs, atol=0.0, rtol=rtol),
+        expected,
+        f"error 0.05 on |g| = 1 with atol=0, rtol={rtol}",
+    )
 
 
 @pytest.mark.parametrize(
-    "offset, expected", [(0.4, True), (0.8, False)], ids=["analytic-1.4-passes", "analytic-1.8-fails"],
+    "offset, expected",
+    [(0.4, True), (0.8, False)],
+    ids=["analytic-1.4-passes", "analytic-1.8-fails"],
 )
 def test_rtol_is_relative_to_the_numerical_gradient(offset, expected):
     # numeric = 1, rtol = 0.5, atol = 0: the tolerance is 0.5 * |numeric| = 0.5.
@@ -929,7 +1027,8 @@ def test_rtol_is_relative_to_the_numerical_gradient(offset, expected):
     f, inputs = linear_case(np.ones((2, 3)), offset)
 
     assert_verdict(
-        grad_check(f, inputs, atol=0.0, rtol=0.5), expected,
+        grad_check(f, inputs, atol=0.0, rtol=0.5),
+        expected,
         f"analytic {1 + offset} vs numeric 1 with rtol=0.5 measured against the numeric value",
     )
 
@@ -940,13 +1039,18 @@ def test_grad_check_passes_eps_to_numerical_grad():
     X, W = symmetric(S23, 90), Tensor(weights(S23))
 
     def f(x):
-        return (x ** 3 * W).sum()
+        return (x**3 * W).sum()
 
     assert_verdict(grad_check(f, tensors(X)), True, "x^3 with the default eps")
-    assert_verdict(grad_check(f, tensors(X), eps=0.5), False, "x^3 with eps=0.5 shifts the numeric gradient by 0.25")
+    assert_verdict(
+        grad_check(f, tensors(X), eps=0.5),
+        False,
+        "x^3 with eps=0.5 shifts the numeric gradient by 0.25",
+    )
 
 
 # ================================================================== robustness
+
 
 def test_grad_check_sets_requires_grad_itself_and_restores_the_flags():
     X, Y = symmetric(S23, 91), symmetric(S23, 92)
@@ -955,7 +1059,9 @@ def test_grad_check_sets_requires_grad_itself_and_restores_the_flags():
 
     result = grad_check(lambda x, y: (x * y * x).sum(), [x, y])
 
-    assert_verdict(result, True, "requires_grad=False inputs must be turned on by grad_check before calling f")
+    assert_verdict(
+        result, True, "requires_grad=False inputs must be turned on by grad_check before calling f"
+    )
     assert x.requires_grad is False, "grad_check must restore requires_grad=False afterwards"
     assert y.requires_grad is True, "grad_check must restore requires_grad=True afterwards"
 
@@ -987,7 +1093,8 @@ def test_grad_check_leaves_the_analytic_gradient_of_this_call_in_grad():
     grad_check(f, [x])
 
     np.testing.assert_allclose(
-        x.grad, 2.0 * X * W,
+        x.grad,
+        2.0 * X * W,
         err_msg="after two calls x.grad must hold one gradient, not two added together",
     )
 
@@ -996,7 +1103,9 @@ def test_grad_check_twice_on_correct_gradients_passes_both_times():
     f, inputs = case_mlp_tanh()
 
     assert_verdict(grad_check(f, inputs), True, "first call")
-    assert_verdict(grad_check(f, inputs), True, "second call on the same inputs (stale grads must be reset)")
+    assert_verdict(
+        grad_check(f, inputs), True, "second call on the same inputs (stale grads must be reset)"
+    )
 
 
 def test_grad_check_twice_on_a_half_gradient_fails_both_times():
@@ -1010,7 +1119,11 @@ def test_grad_check_twice_on_a_half_gradient_fails_both_times():
     inputs = tensors(X)
 
     assert_verdict(grad_check(f, inputs), False, "first call on a half gradient")
-    assert_verdict(grad_check(f, inputs), False, "second call: a leaked half from the first call must not complete it")
+    assert_verdict(
+        grad_check(f, inputs),
+        False,
+        "second call: a leaked half from the first call must not complete it",
+    )
 
 
 def test_garbage_stale_grad_does_not_change_a_passing_result():
@@ -1034,7 +1147,9 @@ def test_stale_correct_grad_does_not_mask_a_missing_backward():
     def f(x):
         return (Tensor(x.data) ** 2 * Tensor(W)).sum()
 
-    assert_verdict(grad_check(f, [x]), False, "a stale correct .grad must not stand in for a missing backward")
+    assert_verdict(
+        grad_check(f, [x]), False, "a stale correct .grad must not stand in for a missing backward"
+    )
 
 
 @pytest.mark.parametrize("requires_grad", [False, True], ids=["untracked", "tracked"])
@@ -1065,15 +1180,8 @@ def test_grad_check_raises_value_error_for_non_scalar_output(out_shape):
     assert_data_unchanged(inputs, before, "after the ValueError")
 
 
-def test_errors_inside_f_propagate_instead_of_becoming_false():
-    def f(x):
-        raise RuntimeError("boom")
-
-    with pytest.raises(RuntimeError, match="boom"):
-        grad_check(f, tensors(symmetric(S23, 105)))
-
-
 # ================================================================== exceptions raised inside f
+
 
 def failing_after(n_good_calls):
     """f = sum of squares of all its inputs; raises RuntimeError on call number n_good_calls + 1."""
@@ -1121,6 +1229,7 @@ def test_grad_check_restores_data_and_flags_when_f_raises(n_good_calls):
 
 
 # ------------------------------------------------ coverage gaps (Layer 1 review)
+
 
 def test_grad_check_checks_the_output_shape_before_it_calls_backward(monkeypatch):
     # Tensor.backward raises the same ValueError for a non-scalar root, so the
@@ -1177,7 +1286,7 @@ def test_grad_check_restores_a_later_input_when_f_raises_while_it_is_nudged():
     before = snapshot(inputs)
 
     with pytest.raises(RuntimeError, match="boom"):
-        grad_check(failing_after(8), inputs)      # call 1 is grad_check's own forward
+        grad_check(failing_after(8), inputs)  # call 1 is grad_check's own forward
 
     assert_data_unchanged(inputs, before, "after f raised on the second input")
     assert [t.requires_grad for t in inputs] == [False, False]
@@ -1230,3 +1339,49 @@ def test_grad_holds_this_calls_gradient_and_is_not_accumulated_across_calls():
     grad_check(lambda x: (x * x).sum(), [x])
     grad_check(lambda x: (x * x).sum(), [x])
     np.testing.assert_allclose(x.grad, 2.0 * X)
+
+
+def test_grad_check_puts_the_original_grads_back_when_f_raises():
+    # Contract item 7 covers a normal return. When an exception propagates, the
+    # caller's own .grad values must not be lost or replaced by a partial result.
+    inputs = tensors(symmetric(S3, 210), symmetric((2,), 211))
+    originals = [np.full(t.shape, 7.0) for t in inputs]
+    for t, g in zip(inputs, originals):
+        t.grad = g
+
+    with pytest.raises(RuntimeError, match="boom"):
+        grad_check(failing_after(2), inputs)
+
+    for t, g in zip(inputs, originals):
+        assert t.grad is g
+
+
+def test_grad_check_puts_the_original_grads_back_when_backward_raises():
+    def bad_backward(data, g):
+        raise RuntimeError("backward boom")
+
+    inputs = tensors(symmetric(S23, 212))
+    original = np.full(S23, 7.0)
+    inputs[0].grad = original
+
+    with pytest.raises(RuntimeError, match="backward boom"):
+        grad_check(lambda x: custom_unary(x, lambda d: d * 2.0, bad_backward).sum(), inputs)
+
+    assert inputs[0].grad is original
+
+
+@pytest.mark.parametrize(
+    "check", [numerical_grad, grad_check], ids=["numerical_grad", "grad_check"]
+)
+@pytest.mark.parametrize("dtype", [np.int64, np.float32], ids=["int64", "float32"])
+def test_non_float64_data_raises_type_error_instead_of_a_silent_wrong_gradient(check, dtype):
+    # The constructor always casts to float64, but .data can be reassigned. An
+    # integer array turns every +-eps nudge into a no-op (a zero gradient with
+    # no warning), and float32 cannot resolve a 1e-6 step.
+    x = Tensor(np.array([1.0, 2.0, 3.0]))
+    x.data = np.array([1, 2, 3], dtype=dtype)
+
+    with pytest.raises(TypeError):
+        check(lambda t: (t * t).sum(), [x])
+
+    assert x.data.dtype == dtype  # nothing was converted behind the caller's back

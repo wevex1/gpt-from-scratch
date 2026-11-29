@@ -35,6 +35,7 @@ These tests drive the backward pass through backward() on a scalar, so a
 non-scalar result is first reduced with .sum() (or weighted by a constant
 tensor and then summed).
 """
+
 import numpy as np
 import pytest
 
@@ -48,6 +49,7 @@ def make(data=X, requires_grad=True):
 
 
 # ------------------------------------------------------------------ sum: forward
+
 
 @pytest.mark.parametrize("axis", [None, 0, 1, -1, -2, (0, 1)])
 @pytest.mark.parametrize("keepdims", [False, True])
@@ -77,6 +79,7 @@ def test_sum_is_wired_into_graph():
 
 
 # ------------------------------------------------------------------ sum: backward
+
 
 def test_sum_all_gives_ones():
     x = make()
@@ -142,6 +145,7 @@ def test_using_the_same_sum_twice_accumulates():
 
 # ------------------------------------------------------------------ mean: forward
 
+
 @pytest.mark.parametrize("axis", [None, 0, 1, -1, -2, (0, 1)])
 @pytest.mark.parametrize("keepdims", [False, True])
 def test_mean_forward_matches_numpy(axis, keepdims):
@@ -163,6 +167,7 @@ def test_mean_requires_grad_follows_input():
 
 
 # ------------------------------------------------------------------ mean: backward
+
 
 def test_mean_all_gives_one_over_n():
     x = make()
@@ -205,8 +210,10 @@ def test_mean_of_squares():
 
 # ===================================================== audit additions: reductions
 
-@pytest.mark.parametrize("reduce", [lambda t: t.sum(axis=0), lambda t: t.mean(axis=0)],
-                         ids=["sum", "mean"])
+
+@pytest.mark.parametrize(
+    "reduce", [lambda t: t.sum(axis=0), lambda t: t.mean(axis=0)], ids=["sum", "mean"]
+)
 def test_reduction_node_grad_keeps_its_own_shape(reduce):
     # The node that sum/mean returns must not have its .grad rewritten into the
     # expanded (keepdims-style) shape while the gradient is pushed back.
@@ -272,8 +279,9 @@ def test_sum_untracked_input_builds_no_gradient():
     assert x.grad is None
 
 
-@pytest.mark.parametrize("axis, count", [(0, 2), (1, 3), (2, 4), (-1, 4), ((0, 2), 8),
-                                         ((1, 2), 12), (None, 24)])
+@pytest.mark.parametrize(
+    "axis, count", [(0, 2), (1, 3), (2, 4), (-1, 4), ((0, 2), 8), ((1, 2), 12), (None, 24)]
+)
 def test_mean_3d_gradient_is_one_over_count(axis, count):
     data = np.arange(24.0).reshape(2, 3, 4)
     x = make(data)
@@ -291,6 +299,7 @@ def test_mean_3d_weighted_over_two_axes():
 
 
 # ------------------------------------------------ coverage gaps (Layer 1 review)
+
 
 def reduced_shape(shape, axis, keepdims):
     return np.sum(np.zeros(shape), axis=axis, keepdims=keepdims).shape
@@ -311,11 +320,22 @@ def expected_reduction_grad(shape, axis, keepdims, W, count):
 
 # (shape, axis, number of elements averaged together)
 REDUCTION_CASES = [
-    ((3, 1), None, 3), ((3, 1), 0, 3), ((3, 1), 1, 1), ((3, 1), -1, 1),
-    ((1, 4), None, 4), ((1, 4), 0, 1), ((1, 4), 1, 4),
-    ((1, 1), None, 1), ((1, 1), 0, 1), ((1, 1), (0, 1), 1),
-    ((2, 3, 4), (-1, -3), 8), ((2, 3, 4), (0, -1), 8), ((2, 3, 4), (-3, -1), 8),
-    ((2, 3, 4), (-1, -2), 12), ((2, 3, 4), (0, 1), 6), ((2, 3, 4), -2, 3),
+    ((3, 1), None, 3),
+    ((3, 1), 0, 3),
+    ((3, 1), 1, 1),
+    ((3, 1), -1, 1),
+    ((1, 4), None, 4),
+    ((1, 4), 0, 1),
+    ((1, 4), 1, 4),
+    ((1, 1), None, 1),
+    ((1, 1), 0, 1),
+    ((1, 1), (0, 1), 1),
+    ((2, 3, 4), (-1, -3), 8),
+    ((2, 3, 4), (0, -1), 8),
+    ((2, 3, 4), (-3, -1), 8),
+    ((2, 3, 4), (-1, -2), 12),
+    ((2, 3, 4), (0, 1), 6),
+    ((2, 3, 4), -2, 3),
 ]
 
 
@@ -356,6 +376,7 @@ def test_sum_backward_with_axis_minus_two_expands_the_right_axis():
 
 # --- invalid axes raise at the forward call
 
+
 @pytest.mark.parametrize("axis", [2, -3, (0, 0), (0, 2), 5])
 @pytest.mark.parametrize("method", ["sum", "mean"])
 def test_invalid_axis_raises_value_error(method, axis):
@@ -364,6 +385,7 @@ def test_invalid_axis_raises_value_error(method, axis):
 
 
 # --- zero-dim and zero-size inputs
+
 
 @pytest.mark.parametrize("method", ["sum", "mean"])
 def test_zero_dim_reduction_keeps_shape_and_keepdims_does_not_change_it(method):
@@ -389,6 +411,7 @@ def test_sum_over_the_empty_axis_gives_zeros_and_an_empty_gradient():
 
 
 # --- tracked and untracked inputs, fan-out of different reductions
+
 
 @pytest.mark.parametrize("method", ["sum", "mean"])
 def test_reduction_of_an_untracked_tensor_next_to_a_tracked_one(method):
