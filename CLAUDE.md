@@ -18,7 +18,7 @@ nudge -> hint -> explanation -> full solution. Move up one rung at a time. Give 
 - Only change a test if the test itself is wrong, and say so.
 
 ## End of each layer
-Quiz first, then the learner rebuilds the layer from memory.
+Quiz the learner.
 
 ## Commands
 ```

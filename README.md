@@ -7,8 +7,8 @@ A learning project: a GPT built from scratch in four layers.
 3. A CNN (PyTorch).
 4. A transformer / GPT (PyTorch).
 
-The plan and progress live in [ROADMAP.md](ROADMAP.md). Layer 1 is built, tested and
-reviewed; the Layer 1 quiz and the rebuild from memory come next.
+The plan and progress live in [ROADMAP.md](ROADMAP.md). Layer 1 is complete; Layer 2 is
+built and tested, with its quiz next.
 
 ## Layout
 
