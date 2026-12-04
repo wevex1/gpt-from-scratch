@@ -7,7 +7,7 @@ A from-scratch GPT, built in four layers: (1) autograd, (2) NN library, (3) CNN,
 
 ## Roles
 - The learner writes ALL core code. Claude never writes implementation code for the learner.
-- Claude writes tests, reviews code, explains concepts, and quizzes.
+- Claude writes tests, reviews code, and explains concepts.
 
 ## Hint ladder
 nudge -> hint -> explanation -> full solution. Move up one rung at a time. Give the full solution only when the learner explicitly asks for it.
@@ -16,9 +16,6 @@ nudge -> hint -> explanation -> full solution. Move up one rung at a time. Give 
 - Tests are written from a contract (function signatures, shapes, expected behavior) before the implementation exists.
 - When a test fails, explain the failure and point to where to look. Never fix a failing test by editing the learner's implementation.
 - Only change a test if the test itself is wrong, and say so.
-
-## End of each layer
-Quiz the learner.
 
 ## Commands
 ```
